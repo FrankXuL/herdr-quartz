@@ -1,0 +1,188 @@
+{
+  "id": "root",
+  "type": "column",
+  "titlebar": "none",
+  "traffic_lights": [
+    14,
+    13
+  ],
+  "background": "canvas",
+  "terminal_padding": [
+    10,
+    8
+  ],
+  "link_handlers": [
+    "ide-editor"
+  ],
+  "children": [
+    {
+      "id": "titlebar",
+      "type": "block",
+      "size": {
+        "px": 40
+      },
+      "window_drag": true,
+      "content": {
+        "mod": "wb-titlebar"
+      }
+    },
+    {
+      "id": "body",
+      "type": "row",
+      "divider": {
+        "width": 0,
+        "color": "#00000000",
+        "hover": "accent"
+      },
+      "gap": 8,
+      "padding": [
+        4,
+        8
+      ],
+      "children": [
+        {
+          "id": "projects",
+          "type": "column",
+          "size": {
+            "px": 240
+          },
+          "min": 170,
+          "max": 420,
+          "radius": 18,
+          "shadow": "lg",
+          "background": "chrome",
+          "children": [
+            {
+              "id": "projects-list",
+              "type": "block",
+              "size": {
+                "weight": 4
+              },
+              "min": 96,
+              "content": {
+                "mod": "wb-projects"
+              }
+            },
+            {
+              "id": "sessions",
+              "type": "block",
+              "size": {
+                "weight": 6
+              },
+              "min": 140,
+              "content": {
+                "mod": "wb-agents"
+              }
+            }
+          ],
+          "padding": [
+            8,
+            8
+          ]
+        },
+        {
+          "id": "sidebar-panel",
+          "type": "column",
+          "size": {
+            "px": 280
+          },
+          "min": 200,
+          "max": 720,
+          "radius": 18,
+          "shadow": "lg",
+          "background": "chrome",
+          "children": [
+            {
+              "id": "tools",
+              "type": "block",
+              "size": {
+                "px": 32
+              },
+              "content": {
+                "mod": "wb-tools"
+              }
+            },
+            {
+              "id": "sidebar",
+              "type": "stack",
+              "active": "view-explorer",
+              "size": {
+                "weight": 1
+              },
+              "children": [
+                {
+                  "id": "view-explorer",
+                  "type": "block",
+                  "content": {
+                    "mod": "wb-explorer"
+                  }
+                },
+                {
+                  "id": "view-git",
+                  "type": "block",
+                  "content": {
+                    "mod": "wb-git"
+                  }
+                }
+              ]
+            }
+          ],
+          "padding": [
+            8,
+            8
+          ]
+        },
+        {
+          "id": "center",
+          "type": "column",
+          "resizable": false,
+          "radius": 18,
+          "shadow": "lg",
+          "background": "chrome",
+          "children": [
+            {
+              "id": "tabs",
+              "type": "block",
+              "size": {
+                "px": 34
+              },
+              "content": {
+                "mod": "wb-tabs"
+              }
+            },
+            {
+              "id": "terminals",
+              "type": "block",
+              "content": {
+                "tab": "active",
+                "pane": {
+                  "background": "#00000000",
+                  "header": {
+                    "content": {
+                      "mod": "wb-pane"
+                    },
+                    "reveal": "always",
+                    "height": 26,
+                    "position": "top"
+                  },
+                  "focus": {
+                    "width": 1,
+                    "color": "accent"
+                  },
+                  "radius": 12,
+                  "gap": 6
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "theme": {
+    "light": "quartz-light",
+    "dark": "quartz-dark"
+  },
+  "window_blur": true,
+  "terminal_opacity": 0.4
+}

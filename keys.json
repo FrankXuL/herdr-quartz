@@ -1,0 +1,12 @@
+{
+  "layout:quartz": {
+    "cmd-p": "wb-titlebar.search-files",
+    "cmd-s": "ide-editor.save",
+    "cmd-shift-e": "wb-tools.files",
+    "cmd-shift-g": "wb-tools.git",
+    "cmd-shift-f": "wb-titlebar.search-content",
+    "cmd-shift-p": "mod.open:wb-commands",
+    "cmd-n": "wb-tabs.new_space",
+    "cmd-b": "wb-tools.toggle-panel"
+  }
+}
