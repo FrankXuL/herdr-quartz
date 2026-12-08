@@ -1,0 +1,5 @@
+{
+  "layout:quartz": {
+    "cmd-i": "mod.open:new-chat"
+  }
+}

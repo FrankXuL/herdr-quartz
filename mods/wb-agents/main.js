@@ -3,6 +3,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from "herdr";
+import { routeSubagentClick } from "./chat-routing.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -170,6 +171,19 @@ export default class Agents extends View {
     run("terminal.peek", { terminal: addr });
   }
 
+  openSubagent(addr) {
+    const terminal = terminals().find((t) => t.address === addr);
+    if (!terminal) return this.peek(addr);
+    // The selected Quartz layout opts in; a chat label alone doesn't imply the mod is installed.
+    const action = routeSubagentClick(terminal, props()?.quartzChat === true, this.listed.has(addr));
+    if (action.kind === "chat") {
+      run("overlay.close", { id: "terminal-peek" });
+      if (this.shownChat) closeOverlay(this.shownChat);
+      this.shownChat = openOverlay(action.overlay);
+    } else if (action.kind === "focus") run("pane.focus", { terminal: action.terminal });
+    else this.peek(action.terminal);
+  }
+
   // Live sub-agents of `addr`, depth first, each with the tree lines in front of it.
   tree(all, addr, lead = []) {
     const kids = all.filter((k) => k.parent === addr && k.state === "live");
@@ -199,7 +213,9 @@ export default class Agents extends View {
       .text_size(12.5)
       .when(on, (el) => el.bg(t.raised))
       .hover((s) => s.bg(t.hover))
-      .on_click(() => (this.listed.has(k.address) ? run("pane.focus", { terminal: k.address }) : this.peek(k.address)))
+      .on_click(() => {
+        this.openSubagent(k.address);
+      })
       .children(s.lines.map(l => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
         .when(Boolean(l), el => el.border_l(1.5).border_color(t.input))
         .when(l === "└" || l === "├", el => el.border_b(1.5).rounded_bl(6))))

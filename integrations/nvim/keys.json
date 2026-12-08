@@ -1,0 +1,6 @@
+{
+  "layout:quartz": {
+    "cmd-e": "mod.open:herdr-nvim",
+    "cmd-o": "herdr-nvim.pick"
+  }
+}

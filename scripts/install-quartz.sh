@@ -4,7 +4,7 @@
 # layout:quartz keys. The frame is Quartz's own (wb-*); the mods it builds on come from
 # herdr-ide and are added only when missing.
 #
-#   scripts/install-quartz.sh            # install, print how to switch
+#   scripts/install-quartz.sh [--integrations none|chat|nvim|both]
 #   HERDR_APP_HOME=... scripts/install-quartz.sh
 set -eu
 
@@ -13,12 +13,37 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 NEW="wb-projects wb-tools wb-titlebar wb-tabs wb-search wb-commands wb-explorer wb-git wb-agents wb-pane"
 SHARED="ide-explorer ide-editor ide-editor-menu ide-changes ide-fileops ide-outline ide-branches ide-worktrees ide-spaces"
 
+usage() {
+  echo "usage: $0 [--integrations none|chat|nvim|both]" >&2
+  exit 2
+}
+
+if [ "$#" -eq 0 ]; then
+  # An existing selection is sticky across ordinary reinstallations. A fresh
+  # install has no cache and starts with no optional integrations.
+  SELECTED="$(python3 "$REPO/scripts/configure-quartz.py" resolve "$APP")"
+elif [ "$#" -eq 2 ] && [ "$1" = "--integrations" ]; then
+  case "$2" in
+    none|chat|nvim|both) SELECTED="$2" ;;
+    *) usage ;;
+  esac
+else
+  usage
+fi
+
 command -v herdr-app >/dev/null 2>&1 || { echo "herdr-app is not on PATH" >&2; exit 1; }
 [ -d "$APP" ] || { echo "no Herdr app folder at $APP" >&2; exit 1; }
 
 for m in $NEW $SHARED; do
   herdr-app check "$REPO/mods/$m" >/dev/null 2>&1 || { echo "check failed: mods/$m" >&2; exit 1; }
 done
+
+# Compose and validate config before replacing installed mods or themes. The
+# private staging directory is discarded if any later install step fails.
+STAGE="$(mktemp -d "$APP/.quartz-install.XXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
+trap 'exit 1' HUP INT TERM
+python3 "$REPO/scripts/configure-quartz.py" prepare "$REPO" "$APP" "$SELECTED" "$STAGE"
 
 # A mod folder must appear with its mod.json already in place, or Herdr docks it.
 # wb-* mods are this layout's own: always replaced. The shared ide-* mods are only
@@ -43,21 +68,14 @@ done
 rmdir "$APP/mods-incoming" 2>/dev/null || true
 [ -z "$MISSING" ] || echo "added missing shared mods:$MISSING"
 
-cp "$REPO/layouts/quartz.json" "$APP/layouts/"
 cp "$REPO/themes/quartz-light.json" "$REPO/themes/quartz-dark.json" "$APP/themes/"
 
-# Add or replace only this layout's key section; every other section stays as it is.
-python3 - "$REPO" "$APP" <<'PY'
-import json, sys
-repo, app = sys.argv[1], sys.argv[2]
-keys = json.load(open(f"{app}/keys.json"))
-keys["layout:quartz"] = json.load(open(f"{repo}/keys.json"))["layout:quartz"]
-with open(f"{app}/keys.json", "w") as f:
-    json.dump(keys, f, indent=2, ensure_ascii=False)
-    f.write("\n")
-PY
-
 for m in $NEW; do herdr-app check "$APP/mods/$m" >/dev/null 2>&1 || { echo "installed check failed: $m" >&2; exit 1; }; done
+
+python3 "$REPO/scripts/configure-quartz.py" commit "$APP" "$STAGE"
+rm -rf "$STAGE"
+trap - EXIT HUP INT TERM
+
 echo "installed: $(echo $NEW | wc -w | tr -d ' ') Quartz mods, $(echo $SHARED | wc -w | tr -d ' ') shared mods, layouts/quartz.json, layout:quartz keys"
 echo "switch to it:  herdr-app do layout.switch '{\"name\":\"quartz\"}'"
 echo "other layouts in Herdr are untouched; this pack only adds quartz"

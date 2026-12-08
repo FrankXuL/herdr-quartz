@@ -57,7 +57,8 @@ herdr-app do layout.switch '{"name":"quartz"}'   # show Quartz
 
 The script copies Quartz's mods (`wb-*`), the editor mods it builds on (`ide-editor`,
 `ide-changes`, `ide-branches`, …), the layout, both themes and the `layout:quartz` key
-bindings into `~/.config/herdr-app`. A mod that is already installed is never replaced.
+bindings into `~/.config/herdr-app`. Quartz's `wb-*` mods are refreshed on reinstall;
+the shared editor mods are added only when missing.
 
 ## Keys
 
@@ -72,6 +73,30 @@ In the `layout:quartz` section of [`keys.json`](keys.json):
 | ⌘⇧P | Quartz's command palette |
 | ⌘N | New space from a folder |
 | ⌘S | Save the shown file |
+
+## Optional integrations
+
+Choose which pinned upstream integrations to install:
+
+```sh
+~/code/quartz/scripts/install-quartz.sh --integrations none
+~/code/quartz/scripts/install-quartz.sh --integrations chat
+~/code/quartz/scripts/install-quartz.sh --integrations nvim
+~/code/quartz/scripts/install-quartz.sh --integrations both
+```
+
+Chat uses herdr-chat 0.7.0 and the ⌘I launcher. Nvim uses herdr-nvim 1.3.1, opens with
+⌘E, and picks files with ⌘O; Quartz Explorer keeps ⌘⇧E. Chat requires Node.js 20 or newer,
+`hc`, and at least one supported agent CLI (`pi`, `claude`, `codex` or `agy`) on `PATH`.
+
+The choice is saved in `~/.config/herdr-app/quartz-integrations.json`. A reinstall without
+`--integrations` keeps that choice; a fresh install starts with `none`. Quartz-scoped custom
+key bindings take precedence over an integration shortcut on the same key, and the installer
+prints which shortcut it skipped.
+
+Choosing `none` removes the integrations from Quartz's layout and keys. Installed mod folders
+and downloaded runtimes stay in place, so shared or separately used upstream integrations
+remain available.
 
 ## What is in the pack
 
