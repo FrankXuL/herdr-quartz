@@ -2,8 +2,9 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from "herdr";
+import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, appHome, exec, checking } from "herdr";
 import { routeSubagentClick } from "./chat-routing.js";
+import { contextFor, contextPercent, contextPresentation, contextTerminals, supportedProviderForTerminal } from "./context.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -93,7 +94,86 @@ export default class Agents extends View {
     if (!Array.isArray(this.pendingPins)) this.pendingPins = [];
     if (!this.pendingPins.length) localStorage.removeItem("pins");
     this.migratingPins = new Set();
+    this.contextReadings = {};
+    this.contextPolling = false;
     cx.timer.every(30000, (cx) => cx.notify());
+    if (!checking()) {
+      this.pollContext(cx);
+      cx.timer.every(10000, (cx) => this.pollContext(cx));
+    }
+  }
+
+  // Read local supported TUI terminals not already covered by the shared chat store.
+  pollContext(cx) {
+    if (checking() || this.contextPolling) return;
+    const all = contextTerminals(terminals());
+    const store = shared("quartz.chat.context") ?? {};
+    const skip = [];
+    const now = Date.now();
+    for (const terminal of all) {
+      const reading = contextFor({
+        shared: store,
+        address: terminal.address,
+        chatId: terminal.labels?.["herdr-chat.chat"],
+        now,
+      });
+      if (contextPercent(reading) != null) skip.push(terminal.address);
+    }
+    if (!all.length || skip.length === all.length) {
+      if (Object.keys(this.contextReadings).length) {
+        this.contextReadings = {};
+        cx.notify();
+      }
+      return;
+    }
+
+    const args = [`${appHome()}/mods/wb-agents/context-tui.mjs`];
+    if (skip.length) args.push("--skip", skip.join(","));
+    this.contextPolling = true;
+    cx.spawn(async (asyncCx) => {
+      try {
+        const result = await exec("node", args);
+        if (result?.code !== 0) return;
+        const parsed = JSON.parse(result.stdout ?? "{}");
+        const readings = parsed?.readings;
+        if (!readings || typeof readings !== "object" || Array.isArray(readings)) return;
+        if (JSON.stringify(readings) === JSON.stringify(this.contextReadings)) return;
+        this.contextReadings = readings;
+        asyncCx.notify();
+      } catch {
+        // Context is optional; a failed read leaves the last successful snapshot in place.
+      } finally {
+        this.contextPolling = false;
+      }
+    });
+  }
+
+  contextForTerminal(terminal, contextStore) {
+    if (!terminal?.address) return null;
+    return contextFor({
+      shared: contextStore,
+      tui: supportedProviderForTerminal(terminal) ? this.contextReadings : {},
+      address: terminal.address,
+      chatId: terminal.labels?.["herdr-chat.chat"],
+    });
+  }
+
+  contextMeter(t, reading, id, indent) {
+    const { percent, level, tooltip } = contextPresentation(reading);
+    if (percent == null) return null;
+    const color = level === "high" ? t.blocked : level === "warn" ? t.working : t.dim;
+    return h_flex()
+      .id(id)
+      .w_full()
+      .h(8)
+      .flex_none()
+      .pl(indent)
+      .gap(6)
+      .items_center()
+      .tooltip(tooltip)
+      .child(div().flex_1().min_w(0).h(3).rounded(2).overflow_hidden().bg(t.border)
+        .child(div().h_full().rounded(2).w(`${percent}%`).bg(color)))
+      .child(div().w(28).h(8).flex_none().text_right().text_size(9).text_color(color).child(`${Math.round(percent)}%`));
   }
 
   // Stamps agents whose state changed. Done and idle count as one: looking at a
@@ -196,32 +276,36 @@ export default class Agents extends View {
     });
   }
 
-  subRow(t, s, shown, compact) {
+  subRow(t, s, shown, compact, contextStore) {
     const k = s.t;
     const st = kidStatus(k, this.listed);
     const pic = icon(k.program, 14, t.foreground);
     const on = k.address === shown;
-    return h_flex()
+    const context = this.contextForTerminal(k, contextStore);
+    const meter = this.contextMeter(t, context, `sub-context-${k.address}`, s.lines.length * 13 + (pic ? 22 : 0));
+    const row = v_flex()
       .id(`sub-${k.address}`)
       .pl(39)
       .pr(8)
       .rounded(8)
-      .h(26)
+      .h(meter ? 38 : 26)
       .flex_none()
       .gap(0)
       .items_center()
-      .text_size(12.5)
       .when(on, (el) => el.bg(t.raised))
       .hover((s) => s.bg(t.hover))
       .on_click(() => {
         this.openSubagent(k.address);
       })
+      .child(h_flex().w_full().h(26).flex_none().gap(0).items_center().text_size(12.5)
       .children(s.lines.map(l => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
         .when(Boolean(l), el => el.border_l(1.5).border_color(t.input))
         .when(l === "└" || l === "├", el => el.border_b(1.5).rounded_bl(6))))
       .when(Boolean(pic), el => el.child(div().mr(8).child(pic)))
       .child(div().flex_1().truncate().text_color(on ? t.foreground : t.muted).child(k.name || k.template || k.program?.name || k.address))
-      .child(this.status(t, { status: st }, compact));
+      .child(this.status(t, { status: st }, compact)))
+      .when(Boolean(meter), el => el.child(meter));
+    return row;
   }
 
   // compact: a ! for blocked where a header already says "Needs you".
@@ -243,6 +327,8 @@ export default class Agents extends View {
     let list = agents();
     this.listed = new Map(list.map((a) => [a.address, a.status]));
     const all = terminals();
+    const terminalsByAddress = new Map(all.map((terminal) => [terminal.address, terminal]));
+    const contextStore = shared("quartz.chat.context") ?? {};
     this.migratePins(all);
     const shown = focused()?.agent;
     const now = Date.now();
@@ -268,7 +354,7 @@ export default class Agents extends View {
       const subs = collapsed ? [] : this.tree(all, a.address);
       const r = row(a, i, subs);
       if (this.folded.has(a.address)) return [r];
-      return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority))];
+      return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority, contextStore))];
     };
 
     // The fold chevron; folded, the count too, colored by the most urgent one.
@@ -361,24 +447,14 @@ export default class Agents extends View {
       // Without a space header above (priority, pinned) the row names its space.
       const full = byPriority || isPinned;
       const name = full ? a.space_name || label(a) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
-      return h_flex()
-        .id(`ag-${a.address}`)
-        .mx(4)
-        .px(8)
+      const context = this.contextForTerminal(terminalsByAddress.get(a.address) ?? a, contextStore);
+      const meter = this.contextMeter(t, context, `context-${a.address}`, pic ? 25 : 0);
+      const top = h_flex()
+        .w_full()
         .h(30)
         .flex_none()
-        .rounded(10)
         .items_center()
         .gap(9)
-        .when(a.focused, (el) => el.bg(t.selected))
-        .cursor_pointer()
-        .hover((s) => s.bg(t.hover))
-        .on_hover((on, cx) => {
-          if (on) this.hovered = a.address;
-          else if (this.hovered === a.address) this.hovered = null;
-          cx.notify();
-        })
-        .on_click(() => run("pane.focus", { pane: a.pane }))
         .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`)
           .when(subs.length > 0, el => el.on_click((_e, cx) => {
             cx.stop_propagation();
@@ -393,6 +469,26 @@ export default class Agents extends View {
         .when(this.hovered === a.address, el => el.child(pin))
         .when(this.hovered !== a.address && Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))
         .child(this.status(t, a, byPriority && !isPinned));
+      return v_flex()
+        .id(`ag-${a.address}`)
+        .mx(4)
+        .px(8)
+        .h(meter ? 38 : 30)
+        .flex_none()
+        .rounded(10)
+        .items_center()
+        .gap(0)
+        .when(a.focused, (el) => el.bg(t.selected))
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_hover((on, cx) => {
+          if (on) this.hovered = a.address;
+          else if (this.hovered === a.address) this.hovered = null;
+          cx.notify();
+        })
+        .on_click(() => run("pane.focus", { pane: a.pane }))
+        .child(top)
+        .when(Boolean(meter), el => el.child(meter));
     };
 
     // Groups in list order: spaces (grouped) or priority sections. Agents of a

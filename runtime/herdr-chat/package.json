@@ -1,0 +1,26 @@
+{
+  "name": "herdr-chat",
+  "version": "0.7.0",
+  "private": true,
+  "type": "module",
+  "description": "Native GUI chat for Pi, Claude Code and Codex in the Herdr desktop app",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ChmaraX/herdr-chat.git"
+  },
+  "homepage": "https://github.com/ChmaraX/herdr-chat#readme",
+  "engines": {
+    "node": ">=20"
+  },
+  "herdr": {
+    "tested": {
+      "app": "0.1.14",
+      "core": "0.1.19"
+    },
+    "minimum": {
+      "app": "0.1.12",
+      "why": "it needs mods that take the keyboard, for the composer, and agents that run in herdr-core: both new in 0.1.12"
+    }
+  }
+}

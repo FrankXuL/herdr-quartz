@@ -22,11 +22,11 @@ test("Nvim shortcuts are Quartz-scoped and leave Quartz Explorer on Cmd+Shift+E"
   assert.equal(baseKeys["layout:quartz"]["cmd-shift-e"], "wb-tools.files");
 });
 
-test("base Quartz keeps ide-editor file links and has no herdr-nvim Files slot", async () => {
+test("base Quartz uses its own file link handler and has no herdr-nvim Files slot", async () => {
   const layout = await readJson("../layouts/quartz.json");
   const hasNvimSlot = (node) => node?.content?.mod === "herdr-nvim"
     || (node?.children ?? []).some(hasNvimSlot);
 
-  assert.ok(layout.link_handlers.includes("ide-editor"));
+  assert.deepEqual(layout.link_handlers, ["wb-links"]);
   assert.equal(hasNvimSlot(layout), false);
 });

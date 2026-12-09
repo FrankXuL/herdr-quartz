@@ -1,15 +1,15 @@
-"""Provision the pinned optional desktop mods used by Quartz.
+"""Provision Quartz's built-in Chat runtime/mods and optional Nvim runtime.
 
-This deliberately installs only runtime assets and mod folders. Quartz owns
-the selected layout and keys, so upstream installer scripts (which edit both)
-are not run here.
+Chat is vendored directly inside this repository (`runtime/herdr-chat/` and
+`mods/{chat,new-chat,chat-menu}/`) so it installs offline without external
+tarballs or patches. Nvim remains an optional pinned upstream download.
 
-Public entry point: ``ensure_runtime(app_home, selected)`` where ``selected``
-contains zero or more of ``"chat"`` and ``"nvim"``. Set
-``QUARTZ_RUNTIME_CACHE`` to a directory containing ``chat/<archive>`` and
-``nvim/<archive>`` for offline use. If the app has no supported stock menu,
-the pinned Herdr menu fallback is cached as ``herdr-app/0.1.18/menu-main.js``.
-``QUARTZ_RUNTIME_OFFLINE=1`` disables network fallback while accepting valid cache files.
+Public entry point: ``ensure_runtime(app_home, selected, repo_root=None)`` where
+``selected`` may contain ``"chat"`` and/or ``"nvim"``. Set ``QUARTZ_RUNTIME_CACHE``
+to a directory containing ``nvim/<archive>`` for offline Nvim installs. If the
+app has no supported stock menu, the pinned Herdr menu fallback is cached as
+``herdr-app/0.1.18/menu-main.js``. ``QUARTZ_RUNTIME_OFFLINE=1`` disables network
+fallback while accepting valid cache files.
 """
 
 from __future__ import annotations
@@ -33,9 +33,6 @@ from pathlib import Path, PurePosixPath
 
 
 CHAT_VERSION = "0.7.0"
-CHAT_ARCHIVE = f"herdr-chat-{CHAT_VERSION}.tar.gz"
-CHAT_URL = f"https://github.com/ChmaraX/herdr-chat/releases/download/v{CHAT_VERSION}/{CHAT_ARCHIVE}"
-CHAT_SHA256 = "6bd1bb4ab998636c0ae04004294e9006d96a0c112ab946f6025bd3ff9df1a83e"
 
 NVIM_VERSION = "1.3.1"
 NVIM_RELEASES = {
@@ -71,9 +68,12 @@ NVIM_MOD_MARK = ".herdr-nvim"
 RUNTIME_MARK = ".quartz-runtime.json"
 MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
 
+IGNORED_MOD_FILES = {"jsconfig.json", ".DS_Store", CHAT_MARK}
+IGNORED_MOD_SUFFIXES = (".d.ts", ".error")
+
 
 class RuntimeProvisionError(RuntimeError):
-    """A pinned runtime could not be verified or installed safely."""
+    """A runtime could not be verified or installed safely."""
 
 
 @dataclass(frozen=True)
@@ -90,6 +90,10 @@ class ModInstall:
     staged: Path
     destination: Path
     marker: str
+
+
+def _default_repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
 
 
 def _arch_name() -> str:
@@ -110,7 +114,7 @@ def _nvim_asset() -> Asset:
     else:
         raise RuntimeProvisionError(
             f"herdr-nvim {NVIM_VERSION} has no desktop bundle for {system}; "
-            "choose the Chat-only integration or none"
+            "choose none"
         )
     filename, digest = NVIM_RELEASES.get((os_name, _arch_name()), ("", ""))
     if not filename:
@@ -123,14 +127,6 @@ def _nvim_asset() -> Asset:
         f"https://github.com/ChmaraX/herdr-nvim/releases/download/v{NVIM_VERSION}/{filename}",
         digest,
     )
-
-
-def _asset(feature: str) -> Asset:
-    if feature == "chat":
-        return Asset("chat", CHAT_ARCHIVE, CHAT_URL, CHAT_SHA256)
-    if feature == "nvim":
-        return _nvim_asset()
-    raise RuntimeProvisionError(f"unknown Quartz integration {feature!r}")
 
 
 def _cache_root() -> Path:
@@ -246,28 +242,17 @@ def _safe_extract(archive: Path, destination: Path) -> None:
         raise RuntimeProvisionError(f"could not unpack {archive.name}: {exc}") from exc
 
 
-def _release_root(extracted: Path, feature: str, asset: Asset) -> Path:
+def _nvim_release_root(extracted: Path, asset: Asset) -> Path:
     roots = [p for p in extracted.iterdir() if p.is_dir()]
     if len(roots) != 1:
         raise RuntimeProvisionError(f"{asset.filename} does not have one release root")
     root = roots[0]
-    if feature == "chat":
-        manifest = root / "package.json"
-        if not (root / "host" / "main.js").is_file() or not (root / "bin" / "herdr-chat-host").is_file():
-            raise RuntimeProvisionError(f"{asset.filename} is missing Chat's host files")
-        try:
-            package = json.loads(manifest.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise RuntimeProvisionError(f"{asset.filename} has no valid package manifest") from exc
-        if package.get("name") != "herdr-chat" or package.get("version") != CHAT_VERSION:
-            raise RuntimeProvisionError(f"{asset.filename} is not herdr-chat {CHAT_VERSION}")
-    else:
-        if not (root / "bin" / "herdr-nvim").is_file():
-            raise RuntimeProvisionError(f"{asset.filename} is missing the Nvim host binary")
-        if not (root / "lua").is_dir() or not (root / "plugin" / "herdr-nvim.lua").is_file():
-            raise RuntimeProvisionError(f"{asset.filename} is missing the Nvim runtime files")
-        if not (root / "herdr-app" / "mods" / "herdr-nvim" / "mod.json").is_file():
-            raise RuntimeProvisionError(f"{asset.filename} is missing the Nvim app mod")
+    if not (root / "bin" / "herdr-nvim").is_file():
+        raise RuntimeProvisionError(f"{asset.filename} is missing the Nvim host binary")
+    if not (root / "lua").is_dir() or not (root / "plugin" / "herdr-nvim.lua").is_file():
+        raise RuntimeProvisionError(f"{asset.filename} is missing the Nvim runtime files")
+    if not (root / "herdr-app" / "mods" / "herdr-nvim" / "mod.json").is_file():
+        raise RuntimeProvisionError(f"{asset.filename} is missing the Nvim app mod")
     return root
 
 
@@ -280,7 +265,9 @@ def _same_tree(left: Path, right: Path, ignore: set[str] | None = None) -> bool:
         return {
             p.relative_to(root).as_posix()
             for p in root.rglob("*")
-            if p.is_file() and p.relative_to(root).as_posix() not in ignored
+            if p.is_file()
+            and p.relative_to(root).as_posix() not in ignored
+            and p.name != ".DS_Store"
         }
 
     left_files, right_files = files(left), files(right)
@@ -296,38 +283,63 @@ def _data_home() -> Path:
     return Path.home() / ".local" / "share"
 
 
-def _stage_tree(source: Path, parent: Path, prefix: str) -> Path:
+def _stage_tree(source: Path, parent: Path, prefix: str, extra_ignore: set[str] | None = None) -> Path:
     parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=f".{prefix}.new.", dir=parent))
+    ignored_names = IGNORED_MOD_FILES | (extra_ignore or set())
+
+    def _ignore(_dir: str, names: list[str]) -> set[str]:
+        return {
+            name
+            for name in names
+            if name in ignored_names or any(name.endswith(suffix) for suffix in IGNORED_MOD_SUFFIXES)
+        }
+
     try:
-        shutil.copytree(source, stage, dirs_exist_ok=True)
+        shutil.copytree(source, stage, dirs_exist_ok=True, ignore=_ignore)
     except OSError:
         shutil.rmtree(stage, ignore_errors=True)
         raise
     return stage
 
 
-def _chat_runtime(source: Path, asset: Asset, data_home: Path) -> Path:
+def _chat_runtime(source: Path, data_home: Path) -> Path:
+    if not (source / "host" / "main.js").is_file() or not (source / "bin" / "herdr-chat-host").is_file():
+        raise RuntimeProvisionError(f"bundled Chat runtime is missing host files at {source}")
     base = data_home / "herdr-chat"
-    preferred = base / CHAT_VERSION
+    preferred = base / "quartz"
     base.mkdir(parents=True, exist_ok=True)
 
-    if preferred.exists() and _same_tree(preferred, source, {RUNTIME_MARK}):
+    if preferred.is_dir() and not preferred.is_symlink() and _same_tree(preferred, source, {RUNTIME_MARK}):
         return preferred
-    if preferred.exists():
-        preferred = base / f"{CHAT_VERSION}-quartz-{asset.sha256[:12]}"
-        if preferred.exists() and not _same_tree(preferred, source, {RUNTIME_MARK}):
-            raise RuntimeProvisionError(f"existing Chat runtime conflicts with {preferred}; left untouched")
-        if preferred.exists():
-            return preferred
 
-    staged = _stage_tree(source, base, f"chat-{CHAT_VERSION}")
-    (staged / RUNTIME_MARK).write_text(
-        json.dumps({"feature": "chat", "version": CHAT_VERSION, "sha256": asset.sha256}) + "\n",
-        encoding="utf-8",
-    )
-    staged.rename(preferred)
-    return preferred
+    staged = _stage_tree(source, base, "chat-quartz")
+    try:
+        for script in (staged / "bin").iterdir():
+            if script.is_file():
+                os.chmod(script, 0o644 if script.suffix == ".mjs" else 0o755)
+        (staged / RUNTIME_MARK).write_text(
+            json.dumps({"feature": "chat", "version": CHAT_VERSION, "source": "bundled"}) + "\n",
+            encoding="utf-8",
+        )
+        backup = None
+        if preferred.exists() or preferred.is_symlink():
+            backup = base / f".quartz.old.{os.getpid()}"
+            if backup.exists():
+                shutil.rmtree(backup)
+            preferred.rename(backup)
+        try:
+            staged.rename(preferred)
+        except OSError:
+            if backup is not None and backup.exists():
+                backup.rename(preferred)
+            raise
+        if backup is not None and backup.exists():
+            shutil.rmtree(backup)
+        return preferred
+    except Exception:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
 
 
 def _nvim_runtime(source: Path, data_home: Path) -> Path:
@@ -382,7 +394,7 @@ def _chat_requirements() -> tuple[str, str, dict[str, str]]:
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         raise RuntimeProvisionError(f"could not check Node.js version: {exc}") from exc
     if major < 20:
-        raise RuntimeProvisionError(f"Node.js 20 or newer is required for herdr-chat 0.7.0 (found {version})")
+        raise RuntimeProvisionError(f"Node.js 20 or newer is required for herdr-chat {CHAT_VERSION} (found {version})")
     agents = {name: path for name in ("pi", "claude", "codex", "agy") if (path := shutil.which(name))}
     if not agents:
         raise RuntimeProvisionError("herdr-chat needs at least one supported agent CLI on PATH (pi, claude, codex, or agy)")
@@ -496,7 +508,7 @@ def _chat_menu_base(app_home: Path, cache: Path) -> str:
 
 
 def _prepare_chat_mods(
-    release: Path,
+    repo_root: Path,
     app_home: Path,
     staged_parent: Path,
     runtime: Path,
@@ -505,11 +517,11 @@ def _prepare_chat_mods(
     agents: dict[str, str],
     app: str,
 ) -> list[ModInstall]:
-    app_mods = release / "herdr-app" / "mods"
+    repo_mods = repo_root / "mods"
     mods_root = app_home / "mods"
     menu_base = _chat_menu_base(app_home, _cache_root())
     try:
-        build_result = subprocess.run([node, str(release / "host" / "main.js"), "build"], capture_output=True, text=True, timeout=30)
+        build_result = subprocess.run([node, str(runtime / "host" / "main.js"), "build"], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeProvisionError(f"herdr-chat host could not report its build: {exc}") from exc
     if build_result.returncode != 0:
@@ -528,22 +540,21 @@ def _prepare_chat_mods(
         "version": CHAT_VERSION,
         "build": build,
         "installedAt": int(time.time() * 1000),
-        # Quartz pins this release and owns its installer; the upstream update
-        # prompt must not run an installer that edits the user's layout/keys.
         "channel": "quartz",
         "update": "",
         **agents,
     }
     plan: list[ModInstall] = []
     for name in ("chat", "new-chat", "chat-menu"):
-        source = app_mods / name
+        source = repo_mods / name
         if not (source / "mod.json").is_file():
-            raise RuntimeProvisionError(f"herdr-chat {CHAT_VERSION} bundle is missing mods/{name}")
+            raise RuntimeProvisionError(f"Quartz repo is missing bundled mods/{name}")
         destination = mods_root / name
         if (destination.exists() or destination.is_symlink()) and not _is_owned_mod(destination, CHAT_MARK, "chat"):
             raise RuntimeProvisionError(f"{destination} is not marked as herdr-chat's; left untouched")
-        staged = _stage_tree(source, staged_parent, f"{name}-chat")
-        (staged / CHAT_MARK).write_text(f"Installed by Quartz from herdr-chat {CHAT_VERSION}.\n", encoding="utf-8")
+        extra_ignore = {"config.json"} if name == "chat" else {"menu-base.js"} if name == "chat-menu" else None
+        staged = _stage_tree(source, staged_parent, f"{name}-chat", extra_ignore=extra_ignore)
+        (staged / CHAT_MARK).write_text(f"Installed by Quartz from bundled herdr-chat {CHAT_VERSION}.\n", encoding="utf-8")
         if name == "chat":
             (staged / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
         elif name == "chat-menu":
@@ -624,17 +635,16 @@ def _commit_mods(plan: list[ModInstall]) -> None:
 
 
 def _install_chat(
+    repo_root: Path,
     app_home: Path,
-    extracted: Path,
-    asset: Asset,
     stage_parent: Path,
     app: str,
     data_home: Path,
 ) -> list[ModInstall]:
-    release = _release_root(extracted, "chat", asset)
+    source = repo_root / "runtime" / "herdr-chat"
     node, hc, agents = _chat_requirements()
-    runtime = _chat_runtime(release, asset, data_home)
-    return _prepare_chat_mods(release, app_home, stage_parent, runtime, node, hc, agents, app)
+    runtime = _chat_runtime(source, data_home)
+    return _prepare_chat_mods(repo_root, app_home, stage_parent, runtime, node, hc, agents, app)
 
 
 def _install_nvim(
@@ -645,17 +655,17 @@ def _install_nvim(
     app: str,
     data_home: Path,
 ) -> list[ModInstall]:
-    release = _release_root(extracted, "nvim", asset)
+    release = _nvim_release_root(extracted, asset)
     runtime = _nvim_runtime(release, data_home)
     return _prepare_nvim_mods(release, app_home, stage_parent, runtime, app)
 
 
-def ensure_runtime(app_home: Path, selected: set[str]) -> None:
-    """Install the pinned runtimes and app mods selected by Quartz.
+def ensure_runtime(app_home: Path, selected: set[str], repo_root: Path | None = None) -> None:
+    """Install Quartz's built-in Chat runtime/mods and optional selected runtimes.
 
-    Existing upstream-owned copies are safely refreshed; unrelated mod folders,
+    Existing Quartz-owned copies are safely refreshed; unrelated mod folders,
     layouts, keys, and user configuration are left alone. This function never
-    removes a runtime when an integration is not selected.
+    removes a runtime when an optional integration is not selected.
     """
     selected = set(selected)
     unknown = selected - {"chat", "nvim"}
@@ -667,24 +677,27 @@ def ensure_runtime(app_home: Path, selected: set[str]) -> None:
     app_home = Path(app_home).expanduser().resolve()
     if not app_home.is_dir():
         raise RuntimeProvisionError(f"Herdr app home does not exist: {app_home}")
+    resolved_repo = Path(repo_root).expanduser().resolve() if repo_root is not None else _default_repo_root()
     app = _app_command()
     data_home = _data_home()
-    cache = _cache_root()
-    assets = {name: _asset(name) for name in sorted(selected)}
-    archives = {name: _download_asset(asset, cache) for name, asset in assets.items()}
+
+    nvim_archive: Path | None = None
+    nvim_asset: Asset | None = None
+    if "nvim" in selected:
+        nvim_asset = _nvim_asset()
+        nvim_archive = _download_asset(nvim_asset, _cache_root())
 
     with tempfile.TemporaryDirectory(prefix=".quartz-runtime-stage-", dir=app_home) as temp_name:
         temp = Path(temp_name)
         staged_parent = temp
         plan: list[ModInstall] = []
         try:
-            for name in sorted(selected):
-                extracted = temp / name
-                _safe_extract(archives[name], extracted)
-                if name == "chat":
-                    plan.extend(_install_chat(app_home, extracted, assets[name], staged_parent, app, data_home))
-                else:
-                    plan.extend(_install_nvim(app_home, extracted, assets[name], staged_parent, app, data_home))
+            if "chat" in selected:
+                plan.extend(_install_chat(resolved_repo, app_home, staged_parent, app, data_home))
+            if "nvim" in selected and nvim_archive is not None and nvim_asset is not None:
+                extracted = temp / "nvim"
+                _safe_extract(nvim_archive, extracted)
+                plan.extend(_install_nvim(app_home, extracted, nvim_asset, staged_parent, app, data_home))
             _commit_mods(plan)
         finally:
             for item in plan:
@@ -692,4 +705,7 @@ def ensure_runtime(app_home: Path, selected: set[str]) -> None:
                     shutil.rmtree(item.staged, ignore_errors=True)
 
 
-__all__ = ["RuntimeProvisionError", "ensure_runtime"]
+__all__ = [
+    "RuntimeProvisionError",
+    "ensure_runtime",
+]

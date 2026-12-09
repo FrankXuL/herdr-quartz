@@ -11,6 +11,7 @@ const PANEL = "sidebar-panel";
 const TOOLS = [
   { child: "view-explorer", label: "文件", tip: "Files (⌘⇧E)" },
   { child: "view-git", label: "Git", tip: "Git (⌘⇧G)" },
+  { child: "view-history", label: "历史", tip: "历史 (⌘⇧H)" },
 ];
 
 function showTool(child) {
@@ -33,6 +34,7 @@ export default class Tools extends View {
         const c = await nextCommand();
         if (c === "files") showTool("view-explorer");
         else if (c === "git") showTool("view-git");
+        else if (c === "history") showTool("view-history");
         else if (c === "toggle-panel") togglePanel();
         cx.notify();
       }

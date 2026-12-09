@@ -7,6 +7,8 @@
     "cmd-shift-f": "wb-titlebar.search-content",
     "cmd-shift-p": "mod.open:wb-commands",
     "cmd-n": "wb-tabs.new_space",
-    "cmd-b": "wb-tools.toggle-panel"
+    "cmd-b": "wb-tools.toggle-panel",
+    "cmd-i": "mod.open:new-chat",
+    "cmd-shift-h": "wb-tools.history"
   }
 }

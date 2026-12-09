@@ -3,18 +3,18 @@
 import json
 import os
 import pathlib
-import shutil
 import stat
 import sys
 import tempfile
 
 
-INTEGRATIONS = {"chat", "nvim"}
+KNOWN_RECORDED_INTEGRATIONS = {"chat", "nvim"}
+OPTIONAL_INTEGRATIONS = {"nvim"}
 SELECTIONS = {
     "none": set(),
-    "chat": {"chat"},
+    "chat": set(),
     "nvim": {"nvim"},
-    "both": {"chat", "nvim"},
+    "both": {"nvim"},
 }
 
 
@@ -28,9 +28,9 @@ def saved_integrations(app):
         return set()
     value = read_json(path)
     integrations = value["integrations"]
-    if not isinstance(integrations, list) or any(item not in INTEGRATIONS for item in integrations):
+    if not isinstance(integrations, list) or any(item not in KNOWN_RECORDED_INTEGRATIONS for item in integrations):
         raise ValueError(f"invalid integration state at {path}: integrations must contain only chat and nvim")
-    return set(integrations)
+    return {item for item in integrations if item in OPTIONAL_INTEGRATIONS}
 
 
 def overlay_keys(repo, integration):
@@ -39,20 +39,7 @@ def overlay_keys(repo, integration):
 
 def resolve(app):
     selected = saved_integrations(app)
-    if selected == {"chat", "nvim"}:
-        return "both"
-    return next(iter(selected), "none")
-
-
-def find_node(node, identifier):
-    if isinstance(node, dict):
-        if node.get("id") == identifier:
-            return node
-        for child in node.get("children", []):
-            found = find_node(child, identifier)
-            if found:
-                return found
-    return None
+    return "nvim" if "nvim" in selected else "none"
 
 
 def write_stage(path, value):
@@ -64,19 +51,6 @@ def prepare(repo, app, selection, stage):
     previous = saved_integrations(app)
     layout = read_json(repo / "layouts" / "quartz.json")
 
-    if "chat" in selected:
-        sessions = find_node(layout, "sessions")
-        if sessions is None:
-            raise ValueError("base Quartz layout has no sessions block")
-        content = sessions.setdefault("content", {})
-        content.setdefault("props", {})["quartzChat"] = True
-        layout["terminal_menu"] = "chat-menu"
-        layout.setdefault("floating", []).append({
-            "id": "new-chat-commands",
-            "content": {"mod": "new-chat", "props": {"role": "commands"}},
-            "edge": "bottom",
-            "align": "start",
-        })
     if "nvim" in selected:
         layout.setdefault("floating", []).append({
             "id": "herdr-nvim-sync",
@@ -105,7 +79,7 @@ def prepare(repo, app, selection, stage):
     quartz_keys = dict(base_quartz)
     quartz_keys.update(custom)
     messages = []
-    for integration in ("chat", "nvim"):
+    for integration in ("nvim",):
         if integration not in selected:
             continue
         for chord, command in overlay_keys(repo, integration).items():
@@ -119,11 +93,10 @@ def prepare(repo, app, selection, stage):
             quartz_keys[chord] = command
     keys["layout:quartz"] = quartz_keys
 
-    if selected:
-        sys.path.insert(0, str(repo / "scripts"))
-        from quartz_runtime import ensure_runtime
+    sys.path.insert(0, str(repo / "scripts"))
+    from quartz_runtime import ensure_runtime
 
-        ensure_runtime(app, selected)
+    ensure_runtime(app, {"chat"} | selected, repo_root=repo)
 
     stage.mkdir(parents=True, exist_ok=True)
     write_stage(stage / "layout.json", layout)

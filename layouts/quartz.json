@@ -12,7 +12,7 @@
     8
   ],
   "link_handlers": [
-    "ide-editor"
+    "wb-links"
   ],
   "children": [
     {
@@ -71,7 +71,24 @@
               },
               "min": 140,
               "content": {
-                "mod": "wb-agents"
+                "mod": "wb-agents",
+                "props": {
+                  "quartzChat": true
+                }
+              }
+            },
+            {
+              "id": "usage",
+              "type": "block",
+              "size": {
+                "px": 36
+              },
+              "content": {
+                "mod": "usage-meter",
+                "props": {
+                  "block": "usage",
+                  "placement": "sidebar-bottom"
+                }
               }
             }
           ],
@@ -123,6 +140,13 @@
                   "content": {
                     "mod": "wb-git"
                   }
+                },
+                {
+                  "id": "view-history",
+                  "type": "block",
+                  "content": {
+                    "mod": "wb-history"
+                  }
                 }
               ]
             }
@@ -141,14 +165,24 @@
           "background": "chrome",
           "children": [
             {
-              "id": "tabs",
-              "type": "block",
+              "id": "tabs-row",
+              "type": "row",
               "size": {
                 "px": 34
               },
-              "content": {
-                "mod": "wb-tabs"
-              }
+              "resizable": false,
+              "children": [
+                {
+                  "id": "tabs",
+                  "type": "block",
+                  "size": {
+                    "weight": 1
+                  },
+                  "content": {
+                    "mod": "wb-tabs"
+                  }
+                }
+              ]
             },
             {
               "id": "terminals",
@@ -177,6 +211,31 @@
           ]
         }
       ]
+    }
+  ],
+  "terminal_menu": "chat-menu",
+  "floating": [
+    {
+      "id": "new-chat-commands",
+      "content": {
+        "mod": "new-chat",
+        "props": {
+          "role": "commands"
+        }
+      },
+      "edge": "bottom",
+      "align": "start"
+    },
+    {
+      "id": "wb-session-restore",
+      "content": {
+        "mod": "wb-session-restore",
+        "props": {
+          "role": "commands"
+        }
+      },
+      "edge": "bottom",
+      "align": "center"
     }
   ],
   "theme": {

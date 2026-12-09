@@ -3,3 +3,8 @@
 jsconfig.json
 *.error
 .DS_Store
+mods/chat/config.json
+mods/chat-menu/menu-base.js
+mods/*/.herdr-chat
+__pycache__/
+*.pyc
