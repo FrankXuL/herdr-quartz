@@ -164,14 +164,16 @@ export default class HerdrChat extends View {
       onChange: (cx) => { this.debug.mark(); cx.notify(); },
       log: (m) => this.log(m),
     });
-    this.delegation = new DelegationController({
-      ...delegationAdapter({
-        cx,
-        cwd: this.cwd ?? home(),
-        parentTerminal: () => this.conn.hostTerminal()?.address ?? this.conn.started?.address ?? null,
-      }),
-      onChange: () => { this.debug.mark(); cx.notify(); },
-    });
+    if (!this.sub) {
+      this.delegation = new DelegationController({
+        ...delegationAdapter({
+          cx,
+          cwd: this.cwd ?? home(),
+          parentTerminal: () => this.conn.hostTerminal()?.address ?? this.conn.started?.address ?? null,
+        }),
+        onChange: () => { this.debug.mark(); cx.notify(); },
+      });
+    }
     if (!this.cwd) this.cwd = p.cwd ?? null;
     this.updater = new Updater({ sub: Boolean(this.sub), log: (m) => this.log(m) }); // a host older than the install (update.js)
     cx.spawn(async (cx) => { await this.updater.load(); this.debug.mark(); cx.notify(); });
@@ -912,7 +914,12 @@ export default class HerdrChat extends View {
   send(cx, mode = "auto") {
     // A leading provider pill sends a separate delegated task. It never enters
     // the primary agent's queue or transcript.
-    if (this.composer.delegationTarget()) return this.sendDelegation(cx);
+    if (this.composer.delegationTarget()) {
+      if (this.delegation) return this.sendDelegation(cx);
+      // A child/peek view can never route a pill. Preserve its visible text as
+      // an ordinary prompt if a stale or externally restored pill reaches it.
+      this.composer.removeDelegation();
+    }
     const editing = this.editingQueued;
     if (mode === "auto" && editing?.lane === "followUp") mode = "followUp";
     this.editingQueued = null;
@@ -956,6 +963,7 @@ export default class HerdrChat extends View {
   }
 
   sendDelegation(cx) {
+    if (!this.delegation) return;
     const draft = this.composer.draft();
     const text = draft.message.replace(/\s+$/, "");
     const images = draft.images.map((image) => image.path);
@@ -968,6 +976,12 @@ export default class HerdrChat extends View {
     cx.spawn(async (cx) => {
       try {
         await this.delegation.dispatch(payload);
+        // The child host has attached its own copies. Release copies owned by this chat after a
+        // successful hand-off; a pending attach still has its source path, so attachImage releases
+        // the returned copy when it sees that this composer no longer owns the chip.
+        for (const image of draft.images) {
+          if (!image.pending) this.req("detach_image", { path: image.path }).catch(() => {});
+        }
       } catch (e) {
         // If the person has started another draft, keep both routes separate:
         // a failed @provider pill must never be prepended to different work.
@@ -1136,6 +1150,7 @@ export default class HerdrChat extends View {
   }
 
   delegationProviders() {
+    if (!this.delegation) return Promise.resolve([]);
     this.delegationProvidersPromise ??= this.delegation.providers().catch((e) => {
       this.log(`delegation providers: ${message(e)}`);
       return [];
@@ -1161,6 +1176,7 @@ export default class HerdrChat extends View {
     if (m.kind === "files" || (m.kind === "mentions" && typeof it === "string")) {
       this.composer.insertFile(it);
     } else if (m.kind === "mentions" && it?.kind === "provider") {
+      if (!this.delegation) return;
       this.composer.insertDelegation(it.provider, it.label);
     } else if (it.source === "skill") { // a pill; the person goes on typing
       this.composer.insertSkill({ command: it.name, name: it.name.replace(/^skill:/, "") });

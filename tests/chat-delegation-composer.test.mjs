@@ -167,6 +167,7 @@ test("a failed concurrent delegation keeps its target and images in a separate r
   assert.match(mainSource, /sendDelegation\(cx\)/, "delegation sends should have their own async path");
   const sendDelegation = extractMethod(mainSource, "  sendDelegation(cx) {", { message: (error) => error?.message ?? String(error) });
   const called = [];
+  const detached = [];
   const composer = {
     value: "",
     chips: [],
@@ -186,6 +187,7 @@ test("a failed concurrent delegation keeps its target and images in a separate r
     composer,
     timeline: { toBottom() {} },
     delegation: { dispatch(payload) { called.push(payload); return new Promise((_resolve, reject) => { rejectDispatch = reject; }); } },
+    req(op, args) { detached.push([op, args]); return Promise.resolve({}); },
     flash(text) { this.lastFlash = text; },
     debug: { mark() {} },
   };
@@ -206,7 +208,112 @@ test("a failed concurrent delegation keeps its target and images in a separate r
 
   assert.deepEqual(called, [{ provider: "claude", text: "inspect @src/main.ts", images: ["/tmp/screenshot.png"] }]);
   assert.deepEqual(composer.recoveries, [draft], "a failed target must remain explicit when another draft exists");
+  assert.deepEqual(detached, [], "failed dispatch must keep the primary image copies for recovery");
   assert.match(main.lastFlash, /child start failed/);
+});
+
+test("a successful delegation releases attached primary copies and leaves a pending attach to its late callback", async () => {
+  const sendDelegation = extractMethod(mainSource, "  sendDelegation(cx) {", { message: (error) => error?.message ?? String(error) });
+  const attachImage = extractMethod(mainSource, "  attachImage(chip, cx) {");
+  const calls = [];
+  const attached = { path: "/app/data/attached/ready.png", size: { w: 640, h: 480 }, pending: false };
+  const pending = { path: "/tmp/pending.png", size: null, pending: true };
+  const draft = { provider: "codex", label: "New task · Codex", text: "@codex inspect", message: "inspect", images: [attached, pending] };
+  const composer = {
+    current: draft,
+    draft() { return this.current; },
+    clear() { this.current = null; },
+    holdDraft() { return "pending"; },
+    releaseDraft(id) { calls.push(["releaseDraft", id]); },
+    hasDraft() { return false; },
+    ownsChip() { return false; },
+    chips: [],
+  };
+  const cx = { spawn(fn) { this.task = fn(this); }, notify() {} };
+  let resolveAttach;
+  const main = {
+    composer,
+    timeline: { toBottom() {} },
+    delegation: { dispatch: async () => ({ status: "running" }) },
+    req(op, args) {
+      calls.push([op, args]);
+      if (op === "attach_image") return new Promise((resolve) => { resolveAttach = resolve; });
+      return Promise.resolve({});
+    },
+    flash() {},
+    debug: { mark() {} },
+  };
+
+  sendDelegation.call(main, cx);
+  await cx.task;
+  assert.deepEqual(calls.filter(([op]) => op === "detach_image"), [
+    ["detach_image", { path: attached.path }],
+  ], "only a primary host copy should be released after a successful dispatch");
+
+  const attachCx = { spawn(fn) { this.task = fn(this); }, notify() {} };
+  attachImage.call(main, pending, attachCx);
+  await Promise.resolve();
+  resolveAttach({ path: "/app/data/attached/late.png", size: { w: 320, h: 240 } });
+  await attachCx.task;
+  assert.deepEqual(calls.filter(([op]) => op === "detach_image"), [
+    ["detach_image", { path: attached.path }],
+    ["detach_image", { path: "/app/data/attached/late.png" }],
+  ], "a late attach should release its new copy exactly once");
+});
+
+test("child chats keep file mentions and normal sends without delegation providers", async () => {
+  assert.match(mainSource, /if\s*\(!this\.sub\)\s*\{\s*this\.delegation\s*=\s*new DelegationController\(/,
+    "only a primary agent chat should own a delegation controller");
+  const delegationProviders = extractMethod(mainSource, "  delegationProviders() {", { message: (error) => error?.message ?? String(error) });
+  const updateMenu = extractMethod(mainSource, "  updateMenu(cx) {", {
+    mentionItems(providers, files) { seen.providers = providers; return files; },
+  });
+  const seen = {};
+  const composer = {
+    menu: null,
+    wanted: () => ({ kind: "mentions", query: "src", start: 0 }),
+  };
+  const cx = { spawn(fn) { this.task = fn(this); }, notify() {} };
+  const child = {
+    composer,
+    delegation: null,
+    delegationProviders,
+    req: async () => ({ files: ["src/main.js"] }),
+    providerId: () => "claude",
+    debug: { mark() {} },
+  };
+  updateMenu.call(child, cx);
+  await cx.task;
+  assert.deepEqual(composer.menu.items, ["src/main.js"]);
+  assert.deepEqual(seen.providers, [],
+    "peek/sub chats should retain workspace file completion without provider choices");
+
+  const send = extractMethod(mainSource, '  send(cx, mode = "auto") {', {
+    NotTaken: class NotTaken extends Error {},
+    message: (error) => error?.message ?? String(error),
+  });
+  const sent = [];
+  composer.value = "@codex inspect this";
+  composer.chips = [];
+  composer.target = { provider: "codex", label: "New task · Codex" };
+  composer.delegationTarget = function() { return this.target; };
+  composer.removeDelegation = function() { this.target = null; };
+  composer.message = function() { return this.target ? "inspect this" : this.value; };
+  composer.clear = function() { this.value = ""; this.chips = []; };
+  const sendCx = { spawn(fn) { this.task = fn(this); }, notify() {} };
+  Object.assign(child, {
+    editingQueued: null,
+    updater: { canRestart: () => false },
+    commandList: () => [],
+    timeline: { toBottom() {} },
+    req(op, args) { sent.push([op, args]); return Promise.resolve({}); },
+    delegation: null,
+    sendDelegation() { assert.fail("a child chat must not dispatch a provider pill"); },
+  });
+  send.call(child, sendCx);
+  await sendCx.task;
+  assert.deepEqual(sent, [["send", { text: "@codex inspect this", mode: "auto" }]],
+    "a no-controller pill should be treated as ordinary text when sent in a child chat");
 });
 
 test("sending a provider-target draft uses delegation dispatch before the primary send path", () => {
@@ -214,6 +321,7 @@ test("sending a provider-target draft uses delegation dispatch before the primar
   const calls = [];
   const main = {
     composer: { delegationTarget: () => ({ provider: "codex", label: "New task · Codex" }) },
+    delegation: {},
     sendDelegation(cx) { calls.push(["delegation", cx]); return "delegated"; },
   };
   const cx = {};
