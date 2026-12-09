@@ -1,4 +1,4 @@
-// The composer's menus (slash commands, @files) and the pickers (model,
+// The composer's menus (slash commands, leading @targets, @files) and the pickers (model,
 // thinking level, permission mode, sessions). Menus filter by what's typed
 // in the composer; a picker has its own filter field and takes the keyboard
 // while open. Both are drawn as an overlay above the composer (main.js puts
@@ -49,6 +49,26 @@ export function slashItems(commands, query) {
     .map((x) => x.c);
 }
 
+// The leading @ menu combines new-task targets with workspace file references.
+// Providers are filtered and relevance-ranked by their IDs and display names,
+// then placed ahead of the host-ranked file results unchanged.
+export function mentionItems(providers, files, query, currentProvider = null, labelFor = defaultProviderLabel) {
+  const seen = new Set();
+  const targets = (providers ?? []).map((provider, i) => {
+    if (typeof provider !== "string" || !provider || seen.has(provider)) return null;
+    seen.add(provider);
+    const display = labelFor(provider);
+    const label = `New task · ${display}`;
+    const relevance = Math.max(rank(provider, query), rank(display, query));
+    return relevance > 0 ? { item: { kind: "provider", provider, label, current: provider === currentProvider }, relevance, i } : null;
+  }).filter(Boolean).sort((a, b) => b.relevance - a.relevance || a.i - b.i).map((x) => x.item);
+  return [...targets, ...(files ?? [])];
+}
+
+function defaultProviderLabel(provider) {
+  return provider.replace(/[-_]/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
 const SOURCE = { builtin: "", extension: "ext", prompt: "prompt", skill: "skill" };
 
 // The card every menu and picker sits in. `o`: {id, onWheel(dy, cx), onOutside(cx)}; dy in layout px.
@@ -62,7 +82,10 @@ function card(t, o) {
 // menu: {kind, query, items, sel, top}; o: {onPick(index, cx), onWheel, onOutside, keys(name) → "⇧⌘M"|null}
 export function menuView(menu, t, o) {
   if (!menu?.items?.length) {
-    if (menu?.kind === "files" && menu.loading) return card(t, { id: "menu-card", onOutside: o.onOutside }).child(div().px(10).py(8).text_size(12).text_color(t.dim).child("Searching files…"));
+    if ((menu?.kind === "files" || menu?.kind === "mentions") && menu.loading) {
+      const text = menu.kind === "mentions" ? "Searching providers and files…" : "Searching files…";
+      return card(t, { id: "menu-card", onOutside: o.onOutside }).child(div().px(10).py(8).text_size(12).text_color(t.dim).child(text));
+    }
     return null;
   }
   const { start, list } = windowOf(menu.items, menu, ROWS);
@@ -79,6 +102,10 @@ export function menuView(menu, t, o) {
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(it.description ?? ""))
         .when(Boolean(key), (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(key)))
         .when(Boolean(SOURCE[it.source]), (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child(SOURCE[it.source])));
+    } else if (menu.kind === "mentions" && it?.kind === "provider") {
+      row = row.child(icon("sparkles", 12).text_color(t.accent))
+        .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(it.label))
+        .when(it.current, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child("current provider")));
     } else {
       const slash = it.lastIndexOf("/");
       row = row.child(icon("file-text", 12).text_color(t.dim))
@@ -88,9 +115,11 @@ export function menuView(menu, t, o) {
     return row;
   });
   const more = menu.items.length > ROWS ? ` · ${start + 1}–${start + list.length} of ${menu.items.length}` : "";
+  const hint = menu.kind === "mentions" ? "↑↓ choose · Enter new task / insert file · Tab complete · Esc close"
+    : "↑↓ choose · Enter " + (menu.kind === "slash" && !menu.skillsOnly ? "run" : "insert") + (menu.skillsOnly ? "" : " · Tab complete") + " · Esc close";
   const footer = h_flex().px(10).pt(4).gap(10).text_size(10.5).text_color(t.dim)
-    .child(div().flex_1().child(`${plural(menu.items.length, menu.kind === "files" ? "file" : menu.skillsOnly ? "skill" : "command")}${more}`))
-    .child("↑↓ choose · Enter " + (menu.kind === "slash" && !menu.skillsOnly ? "run" : "insert") + (menu.skillsOnly ? "" : " · Tab complete") + " · Esc close");
+    .child(div().flex_1().child(`${plural(menu.items.length, menu.kind === "files" ? "file" : menu.kind === "mentions" ? "result" : menu.skillsOnly ? "skill" : "command")}${more}`))
+    .child(hint);
   return card(t, { id: "menu-card", onWheel: (dy, cx) => o.onWheel(dy, cx), onOutside: o.onOutside })
     .child(v_flex().gap(1).children(rows)).child(footer);
 }

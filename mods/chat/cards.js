@@ -11,7 +11,7 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { absTime, alpha, baseName, count, duration, fileChip, icon, money, plural, relTime, shortPath, skillsOf, spinner, thumbnail, typedText, unwrapHc } from "./util.js";
+import { absTime, alpha, baseName, count, duration, fileChip, icon, money, plural, relTime, shortPath, skillsOf, spinner, thumbnail, typedText, unwrapHc, PROVIDER_NAMES, providerIcon } from "./util.js";
 import { blocks, copyButton, diffView, outputBox, prose, textDiff } from "./rich.js";
 import { cardLive, defaultOpen, groupCards, groupSummary } from "./rows.js";
 import { SPACE } from "./space.js";
@@ -35,6 +35,7 @@ export function row(r, c) {
 
 function rowBody(r, c) {
   if (r.kind === "group") return group(r, c);
+  if (r.kind === "delegation") return delegation(r, c);
   if (r.kind === "footer") return actions(null, r.footer, c);
   if (r.kind === "activity") return activity(c);
   return item(r.item, c, r.footer, r.slot);
@@ -361,6 +362,65 @@ function group(r, c) {
   return v_flex()
     .child(head)
     .children(body ? [body] : []);
+}
+
+const DELEGATION_STATUS = { starting: "Starting", running: "Working", completed: "Completed", stopped: "Stopped", failed: "Failed" };
+
+function progressText(progress) {
+  if (typeof progress === "string") return progress;
+  if (!progress || typeof progress !== "object") return "";
+  return [...new Set([progress.text, progress.tool, progress.name]
+    .filter((x) => typeof x === "string" && x.trim()))].join(" · ");
+}
+
+function detailText(value) {
+  if (typeof value === "string") return value;
+  return value == null ? "" : JSON.stringify(value, null, 2);
+}
+
+// A dispatched run keeps a compact timeline card; its final output is folded
+// until opened, and Stop always targets this run id alone.
+export function delegation(r, c) {
+  const run = r.run;
+  const t = c.t;
+  const openKey = `delegation:${run.id}`;
+  const open = c.expanded.has(openKey);
+  const active = run.status === "starting" || run.status === "running";
+  const hasDetail = run.result != null || run.error != null;
+  const progress = progressText(run.progress);
+  const status = DELEGATION_STATUS[run.status] ?? run.status ?? "Queued";
+  const statusColor = run.status === "failed" ? t.ansi1 : active ? t.working : run.status === "stopped" ? t.dim : t.ansi2;
+  const label = run.label || PROVIDER_NAMES[run.provider] || run.provider || "Agent";
+  const head = h_flex().id(`delegation-${run.id}`).h(34).px(10).gap(8).items_center()
+    .child(providerIcon(run.provider, 14))
+    .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(t.foreground).child(label))
+    .child(div().flex_none().text_size(11.5).text_color(statusColor).child(status))
+    .when(active, (e) => e.child(h_flex().id(`delegation-stop-${run.id}`).flex_none().px(7).h(22).items_center().rounded(6)
+      .cursor_pointer().text_size(11.5).text_color(t.ansi1).hover((s) => s.bg(t.hover)).child("Stop")
+      .on_click((_e, cx) => { cx.stop_propagation(); c.stopDelegation(run.id, cx); })));
+  const summary = String(run.text ?? "").replace(/\s+/g, " ").trim();
+  const details = [];
+  if (open && run.error != null) details.push(h_flex().flex_wrap().gap(6).items_start()
+    .child(div().flex_none().text_size(11.5).text_color(t.ansi1).child("Error"))
+    .child(div().min_w(0).flex_1().text_size(12.5).line_height("19px").text_color(t.foreground)
+      .child(prose(`delegation-error-${run.id}`, detailText(run.error), c.openLink))));
+  if (open && run.result != null) details.push(v_flex().gap(4)
+    .child(div().text_size(11.5).text_color(t.dim).child("Result"))
+    .child(div().text_size(12.5).line_height("19px").text_color(t.foreground)
+      .child(prose(`delegation-result-${run.id}`, detailText(run.result), c.openLink))));
+  return v_flex().rounded(10).overflow_hidden().border_1()
+    .border_color(run.status === "failed" ? alpha(t.ansi1, 0.45) : t.border).bg(t.surface)
+    .child(head)
+    .when(Boolean(summary), (e) => e.child(div().px(10).pb(4).min_w(0).truncate().text_size(11.5).text_color(t.muted).child(summary)))
+    .when(Boolean(progress), (e) => e.child(h_flex().px(10).pb(7).gap(6).items_center().text_size(11.5).text_color(t.dim)
+      .child(active ? spinner(10, statusColor) : div().w(10).flex_none())
+      .child(div().min_w(0).truncate().child(progress))))
+    .when(hasDetail, (e) => e.child(h_flex().id(`delegation-result-toggle-${run.id}`).px(10).pb(7).gap(5).items_center()
+      .cursor_pointer().text_size(11.5).text_color(t.dim).hover((s) => s.text_color(t.foreground))
+      .on_click((_e, cx) => c.toggle(openKey, cx))
+      .child(icon(open ? "chevron-down" : "chevron-right", 11))
+      .child(open ? "Hide result" : run.error != null && run.result == null ? "Show error" : "Show result")))
+    .when(open && hasDetail, (e) => e.child(v_flex().border_t_1().border_color(c.line).px(10).py(8).gap(8).children(details)));
 }
 
 // While Pi works: what it's doing now, at the bottom of the timeline.

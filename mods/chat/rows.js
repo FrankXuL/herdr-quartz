@@ -5,9 +5,10 @@
 //   and so are info notifies (the toast says it);
 // - the last assistant row of a finished run carries the run's footer
 //   (model · time · tokens · cost), or a footer row follows the run;
+// - delegated runs appear by dispatch time without reordering host items;
 // - while Pi works (or waits on a dialog), an activity row comes last;
 // - an extension's notify repeated word for word (after a resume) shows once.
-// Pure: the view calls it on every render (O(items)).
+// Pure: the view calls it on every render (O(items + runs), or O(items) without runs).
 
 export function visible(it) {
   if (it.kind === "assistant") {
@@ -59,21 +60,80 @@ export function cardLive(card, children) {
   return kids.filter((k) => k.kind === "tool").slice(-1);
 }
 
-// state: ChatState. Returns rows: {id, kind: "item"|"group"|"footer"|"activity", ...},
-// with `rows.children` (childrenOf) for the agent cards.
-export function buildRows(items, state) {
+// Merge the host's primary stream and the controller's dispatch-ordered runs.
+// Same-time primary items stay ahead, even when their timestamps recur later
+// in the host stream.
+function orderedEvents(items, runs) {
+  const primary = items.filter((it) => !it.parent);
+  const lastAt = new Map();
+  for (let i = 0; i < primary.length; i++) {
+    const ts = primary[i].ts;
+    if (typeof ts === "number" && Number.isFinite(ts)) lastAt.set(ts, i);
+  }
+  const events = [];
+  let i = 0, j = 0;
+  while (i < primary.length && j < runs.length) {
+    const item = primary[i];
+    const itemTime = typeof item.ts === "number" && Number.isFinite(item.ts) ? item.ts : null;
+    const run = runs[j];
+    const runTime = typeof run.ts === "number" && Number.isFinite(run.ts) ? run.ts : null;
+    if (itemTime == null || runTime == null) {
+      events.push({ kind: "item", item });
+      i++;
+    } else if (runTime < itemTime) {
+      // If a matching primary timestamp appears later, defer this run until
+      // that item is emitted so primary wins all same-millisecond ties.
+      if ((lastAt.get(runTime) ?? -1) >= i) {
+        events.push({ kind: "item", item });
+        i++;
+      } else {
+        events.push({ kind: "delegation", run });
+        j++;
+      }
+    } else if (runTime === itemTime) {
+      events.push({ kind: "item", item });
+      i++;
+    } else {
+      events.push({ kind: "item", item });
+      i++;
+    }
+    // Equal-time primary records can be non-adjacent in the host stream. Keep
+    // consuming primary items until its last occurrence before emitting runs.
+    while (j < runs.length && i > (lastAt.get(runs[j].ts) ?? -1)
+      && typeof runs[j].ts === "number" && Number.isFinite(runs[j].ts)
+      && itemTime != null && runs[j].ts === itemTime) {
+      events.push({ kind: "delegation", run: runs[j++] });
+    }
+  }
+  while (i < primary.length) events.push({ kind: "item", item: primary[i++] });
+  while (j < runs.length) events.push({ kind: "delegation", run: runs[j++] });
+  return events;
+}
+
+// state: ChatState. Returns rows: {id, kind: "item"|"group"|"delegation"|"footer"|"activity", ...},
+// with `rows.children` (childrenOf) for the agent cards. Delegation runs are
+// inserted by timestamp without reordering the host's primary item stream.
+export function buildRows(items, state, runs = []) {
   const rows = [];
   rows.children = childrenOf(items);
   let group = null;
   const notified = new Set();
+  let run = null;
+  const pushPrimary = (row) => {
+    rows.push(row);
+    if (run) {
+      run.lastRow = row;
+      run.lastRowIndex = rows.length - 1;
+    }
+  };
   const flush = () => {
     if (!group) return;
-    if (group.length === 1) rows.push({ id: group[0].id, kind: "item", item: group[0] });
-    else rows.push({ id: `g-${group[0].id}`, kind: "group", items: group });
+    if (group.length === 1) pushPrimary({ id: group[0].id, kind: "item", item: group[0] });
+    else pushPrimary({ id: `g-${group[0].id}`, kind: "group", items: group });
     group = null;
   };
-  // Runs: from one user message to the next. The footer goes on the run's last row.
-  let run = null;
+  // Runs: from one user message to the next. The footer stays with the last
+  // primary row even when a delegation card follows it in timestamp order.
   const endRun = (done) => {
     if (!run) return;
     const r = run;
@@ -81,15 +141,27 @@ export function buildRows(items, state) {
     if (!done || !r.assistants.length) return;
     const foot = footerOf(r.assistants);
     if (!foot) return;
-    const last = rows[rows.length - 1];
+    const last = r.lastRow;
     if (last?.kind === "item" && last.item.kind === "assistant") last.footer = foot;
-    else rows.push({ id: `f-${r.assistants[r.assistants.length - 1].id}`, kind: "footer", footer: foot });
+    else {
+      const index = r.lastRowIndex;
+      rows.splice(index < 0 || rows[index] !== last ? rows.length : index + 1, 0, {
+        id: `f-${r.assistants[r.assistants.length - 1].id}`, kind: "footer", footer: foot,
+      });
+    }
   };
-  for (const it of items) {
+  const events = runs.length ? orderedEvents(items, runs) : items;
+  for (const event of events) {
+    if (runs.length && event.kind === "delegation") {
+      flush();
+      rows.push({ id: event.run.id, kind: "delegation", run: event.run });
+      continue;
+    }
+    const it = runs.length ? event.item : event;
     if (it.kind === "user") {
       flush();
       endRun(true);
-      run = { assistants: [] };
+      run = { assistants: [], lastRow: null, lastRowIndex: -1 };
     }
     if (it.parent) continue; // nested under its agent card
     // An extension's notify that repeats an earlier one word for word (a startup
@@ -99,14 +171,14 @@ export function buildRows(items, state) {
       if (notified.has(key)) continue;
       notified.add(key);
     }
-    if (it.kind === "assistant") (run ??= { assistants: [] }).assistants.push(it);
+    if (it.kind === "assistant") (run ??= { assistants: [], lastRow: null, lastRowIndex: -1 }).assistants.push(it);
     if (!visible(it)) continue;
     if (WORK.has(it.kind)) {
       (group ??= []).push(it);
       continue;
     }
     flush();
-    rows.push({ id: it.id, kind: "item", item: it });
+    pushPrimary({ id: it.id, kind: "item", item: it });
   }
   flush();
   const working = state.phase === "working" || state.phase === "compacting";

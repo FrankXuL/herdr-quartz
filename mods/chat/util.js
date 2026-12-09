@@ -21,6 +21,10 @@ const FULL_COLOR = new Set(["claude", "codex", "agy"]);
 // The agents a chat can run (host/providers/index.ts has the same ids): name and icon.
 export const PROVIDER_NAMES = { pi: "Pi", claude: "Claude Code", codex: "Codex", agy: "Antigravity" }; // until the host says (state.providerName)
 export const PROVIDERS = Object.keys(PROVIDER_NAMES);
+const PROVIDER_ALIASES = { "claude-code": "claude", antigravity: "agy" };
+export function providerFromAgentKey(key) {
+  return PROVIDERS.includes(key) ? key : PROVIDER_ALIASES[key] ?? null;
+}
 // A chat opened with no agent named (a layout block `{mod: "chat"}`) and no registry entry.
 export const DEFAULT_PROVIDER = "pi";
 export function providerIcon(provider, size = 14) {

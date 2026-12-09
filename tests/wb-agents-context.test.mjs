@@ -434,6 +434,77 @@ test("primary agent context meter indents under its icon", async () => {
   assert.match(row, /this\.contextMeter\(t, context, `context-\$\{a\.address\}`, pic \? 25 : 0\)/);
 });
 
+test("sub-agent rows use their terminal session label and keep existing name fallbacks", async () => {
+  const element = () => {
+    const node = { _children: [] };
+    let proxy;
+    proxy = new Proxy(node, {
+      get(target, key) {
+        if (key === "child") return (child) => { target._children.push(child); return proxy; };
+        if (key === "children") return (children) => { target._children.push(...children); return proxy; };
+        if (key === "when") return (condition, callback) => { if (condition) callback(proxy); return proxy; };
+        if (key in target) return target[key];
+        return () => proxy;
+      },
+    });
+    return proxy;
+  };
+  const rowText = (node) => typeof node === "string"
+    ? [node]
+    : (node?._children ?? []).flatMap(rowText);
+  const Agents = await loadAgentsClass({ div: element, h_flex: element, v_flex: element });
+  const view = new Agents();
+  view.listed = new Map();
+  const terminals = [
+    {
+      address: "codex-host-1",
+      parent: "parent",
+      state: "live",
+      status: "idle",
+      name: "codex-host-1",
+      labels: {
+        "herdr-chat.chat": "chat-1",
+        "herdr-chat.role": "delegated-host",
+        "herdr-chat.provider": "codex",
+        "herdr-chat.session-label": "codex #1",
+      },
+    },
+    {
+      address: "codex-host-2",
+      parent: "parent",
+      state: "live",
+      status: "idle",
+      name: "codex-host-2",
+      labels: {
+        "herdr-chat.chat": "chat-2",
+        "herdr-chat.role": "delegated-host",
+        "herdr-chat.provider": "codex",
+        "herdr-chat.session-label": "codex #2",
+      },
+    },
+  ];
+  const rows = view.tree(terminals, "parent").map((sub) => rowText(view.subRow({}, sub, null, false, {})).join(""));
+
+  assert.match(rows[0], /codex #1/);
+  assert.doesNotMatch(rows[0], /codex #2/);
+  assert.match(rows[1], /codex #2/);
+  assert.doesNotMatch(rows[1], /codex #1/);
+
+  const nameRow = rowText(view.subRow({}, {
+    t: { ...terminals[0], labels: {} },
+    lines: [],
+  }, null, false, {})).join("");
+  assert.match(nameRow, /codex-host-1/);
+  assert.doesNotMatch(nameRow, /codex #1/);
+
+  const templateRow = rowText(view.subRow({}, {
+    t: { ...terminals[0], address: "fallback-template", labels: {}, name: "", template: "Codex helper" },
+    lines: [],
+  }, null, false, {})).join("");
+  assert.match(templateRow, /Codex helper/);
+  assert.doesNotMatch(templateRow, /codex #1/);
+});
+
 test("real Claude, Codex, and Antigravity transcript rows produce current context readings", () => {
   assert.equal(parseTuiTranscriptLine, parseTranscriptLine, "context-tui exposes the same tested transcript parser");
 

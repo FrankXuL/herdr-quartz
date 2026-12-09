@@ -33,7 +33,8 @@ import { modPanes, readDoc } from "./place.js";
 import { getDoc, hideHost, locate } from "./hostpane.js";
 import { SHORTCUTS, actionName, chordOf, errors as keyErrors, keyHint, loadShortcuts, shortcuts, withKey } from "./shortcuts.js";
 import { keepKeys } from "./keymap.js";
-import { Connection, NotTaken, readConfig, readRegistry, registeredHost, runsHost } from "./connection.js";
+import { Connection, NotTaken, delegationAdapter, readConfig, readRegistry, registeredHost, runsHost } from "./connection.js";
+import { DelegationController } from "./delegation.js";
 import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
 import { lineOf, planProgress, row, samePlan } from "./cards.js";
@@ -43,7 +44,7 @@ import { branchChip, emptyState, footerControls, planStrip, queueChips, queueLab
 import { openFile as openInExternalEditor } from "./files.js";
 import { openChatMarkdownLink, quartzOpenRequest } from "./file-links.js";
 import { Composer } from "./composer.js";
-import { Picker, menuView, slashItems, wheel as wheelMenu } from "./menus.js";
+import { Picker, menuView, mentionItems, slashItems, wheel as wheelMenu } from "./menus.js";
 import { DialogCard } from "./dialogs.js";
 import { Debug } from "./debug.js";
 import { Updater, quiet } from "./update.js";
@@ -162,6 +163,14 @@ export default class HerdrChat extends View {
       onFlush: (cx) => { this.debug.mark(); cx.notify(); },
       onChange: (cx) => { this.debug.mark(); cx.notify(); },
       log: (m) => this.log(m),
+    });
+    this.delegation = new DelegationController({
+      ...delegationAdapter({
+        cx,
+        cwd: this.cwd ?? home(),
+        parentTerminal: () => this.conn.hostTerminal()?.address ?? this.conn.started?.address ?? null,
+      }),
+      onChange: () => { this.debug.mark(); cx.notify(); },
     });
     if (!this.cwd) this.cwd = p.cwd ?? null;
     this.updater = new Updater({ sub: Boolean(this.sub), log: (m) => this.log(m) }); // a host older than the install (update.js)
@@ -901,6 +910,9 @@ export default class HerdrChat extends View {
   // `mode`: "auto" (Enter: steers while the agent works) or "followUp" (Alt+Enter: after this run).
   // A follow-up taken out of its lane for editing goes back to it on Enter (its lane never changes implicitly).
   send(cx, mode = "auto") {
+    // A leading provider pill sends a separate delegated task. It never enters
+    // the primary agent's queue or transcript.
+    if (this.composer.delegationTarget()) return this.sendDelegation(cx);
     const editing = this.editingQueued;
     if (mode === "auto" && editing?.lane === "followUp") mode = "followUp";
     this.editingQueued = null;
@@ -941,6 +953,45 @@ export default class HerdrChat extends View {
       }
       cx.notify();
     });
+  }
+
+  sendDelegation(cx) {
+    const draft = this.composer.draft();
+    const text = draft.message.replace(/\s+$/, "");
+    const images = draft.images.map((image) => image.path);
+    if (!text.trim() && !images.length) return;
+    const payload = { provider: draft.provider, text, images };
+    this.editingQueued = null;
+    const pendingDraft = this.composer.holdDraft(draft);
+    this.composer.clear();
+    this.timeline.toBottom();
+    cx.spawn(async (cx) => {
+      try {
+        await this.delegation.dispatch(payload);
+      } catch (e) {
+        // If the person has started another draft, keep both routes separate:
+        // a failed @provider pill must never be prepended to different work.
+        if (this.composer.hasDraft()) this.composer.addRecovery(draft, "failed");
+        else this.composer.restoreDraft(draft);
+        this.flash(`New task · ${draft.label ?? draft.provider}: ${message(e)}`, cx);
+      } finally {
+        this.composer.releaseDraft(pendingDraft);
+      }
+      this.debug.mark();
+      cx.notify();
+    });
+  }
+
+  // Restoring a failed send swaps it with the current composer draft, so neither
+  // target can silently become the recipient of the other's prompt.
+  restoreDelegationRecovery(id, cx) {
+    const draft = this.composer.removeRecovery(id);
+    if (!draft) return;
+    if (this.composer.hasDraft()) this.composer.addRecovery(this.composer.draft(), "saved");
+    this.composer.restoreDraft(draft);
+    this.composer.focus();
+    this.debug.mark();
+    cx.notify();
   }
 
   abort(cx) {
@@ -1015,7 +1066,7 @@ export default class HerdrChat extends View {
       const rel = this.cwd && p.startsWith(this.cwd + "/") ? p.slice(this.cwd.length + 1) : p;
       text += (text && !/\s$/.test(text) ? " " : "") + `@${rel} `;
     }
-    if (text !== this.composer.value) this.composer.set(text);
+    if (text !== this.composer.value) this.composer.set(text, this.composer.delegationTarget() ?? {});
     this.composer.focus();
     this.debug.mark();
     cx.notify();
@@ -1029,12 +1080,16 @@ export default class HerdrChat extends View {
     cx.spawn(async (cx) => {
       try {
         const { path, size } = await this.req("attach_image", { path: chip.path }, cx);
-        if (this.composer.chips.includes(chip)) Object.assign(chip, { path, size: size ?? null });
+        if (this.composer.ownsChip(chip)) Object.assign(chip, { path, size: size ?? null });
         else this.req("detach_image", { path }).catch(() => {});
       } catch (e) {
         const i = this.composer.chips.indexOf(chip);
         if (i >= 0 && !/^Unknown op/.test(message(e))) {
           this.composer.removeChip(i);
+          this.flash(message(e), cx);
+        } else if (this.composer.ownsChip(chip) && !/^Unknown op/.test(message(e))) {
+          // A pending image may have moved into a recoverable draft; keep its
+          // original source path there so the child can retry the attachment.
           this.flash(message(e), cx);
         }
       }
@@ -1061,23 +1116,31 @@ export default class HerdrChat extends View {
       this.composer.menu = items.length ? { kind: "slash", query: w.query, items, sel, start: w.start, skillsOnly: Boolean(w.skillsOnly) } : null;
       return;
     }
-    if (prev?.kind === "files" && prev.query === w.query) return;
-    const menu = { kind: "files", query: w.query, items: prev?.kind === "files" ? prev.items : [], sel: 0, loading: true };
+    if (prev?.kind === w.kind && prev.query === w.query && prev.start === w.start) return;
+    const menu = { kind: w.kind, query: w.query, start: w.start, items: [], sel: 0, loading: true };
     this.composer.menu = menu;
     const token = (this.filesToken = (this.filesToken ?? 0) + 1);
     cx.spawn(async (cx) => {
-      try {
-        const d = await this.req("files", { query: w.query, limit: 50 }, cx);
-        if (token !== this.filesToken || this.composer.menu !== menu) return;
-        menu.items = d?.files ?? [];
-        menu.loading = false;
-        if (!menu.items.length) this.composer.menu = null;
-      } catch {
-        if (this.composer.menu === menu) this.composer.menu = null;
-      }
+      const [files, providers] = await Promise.all([
+        this.req("files", { query: w.query, limit: 50 }, cx).then((d) => d?.files ?? [], () => []),
+        w.kind === "mentions" ? this.delegationProviders() : Promise.resolve([]),
+      ]);
+      if (token !== this.filesToken || this.composer.menu !== menu) return;
+      const labelFor = (provider) => PROVIDER_NAMES[provider] ?? modelTab(provider);
+      menu.items = mentionItems(w.kind === "mentions" ? providers : [], files, w.query, this.providerId(), labelFor);
+      menu.loading = false;
+      if (!menu.items.length) this.composer.menu = null;
       this.debug.mark();
       cx.notify();
     });
+  }
+
+  delegationProviders() {
+    this.delegationProvidersPromise ??= this.delegation.providers().catch((e) => {
+      this.log(`delegation providers: ${message(e)}`);
+      return [];
+    });
+    return this.delegationProvidersPromise;
   }
 
   // The slash commands: the host's (built-ins, then the agent's).
@@ -1095,8 +1158,10 @@ export default class HerdrChat extends View {
     const m = this.composer.menu;
     const it = m?.items?.[i ?? m.sel];
     if (!it) return;
-    if (m.kind === "files") {
+    if (m.kind === "files" || (m.kind === "mentions" && typeof it === "string")) {
       this.composer.insertFile(it);
+    } else if (m.kind === "mentions" && it?.kind === "provider") {
+      this.composer.insertDelegation(it.provider, it.label);
     } else if (it.source === "skill") { // a pill; the person goes on typing
       this.composer.insertSkill({ command: it.name, name: it.name.replace(/^skill:/, "") });
     } else if (complete || /^</.test(it.args ?? "")) { // required args: complete, let the person type them
@@ -1482,7 +1547,7 @@ export default class HerdrChat extends View {
 
   toggle(id, cx) {
     if (id.startsWith("g-")) {
-      const r = buildRows(this.store.items, this.store.state).find((x) => x.id === id);
+      const r = buildRows(this.store.items, this.store.state, this.delegation?.runs ?? []).find((x) => x.id === id);
       const now = this.groups.get(id) ?? (r ? defaultOpen(r) : false);
       this.groups.set(id, !now);
       this.animateGroup(id, now ? "close" : "open", cx);
@@ -1563,6 +1628,18 @@ export default class HerdrChat extends View {
     if (id.startsWith("code:")) this.setCodeProps(id.slice(5), null, cx);
     this.debug.mark();
     cx.notify();
+  }
+
+  stopDelegation(id, cx) {
+    cx.spawn(async (cx) => {
+      try {
+        await this.delegation.stop(id);
+      } catch (e) {
+        this.flash(`Stop new task: ${message(e)}`, cx);
+      }
+      this.debug.mark();
+      cx.notify();
+    });
   }
 
   // Edit and resend: the message's text back in the composer.
@@ -1840,7 +1917,7 @@ export default class HerdrChat extends View {
     else if (c.startsWith("wheel:")) this.wheel(Number(c.slice(6)), cx);
     else if (c === "outside") this.outside(cx);
     else if (c.startsWith("shortcut:")) this.shortcut(c.slice(9), cx);
-    else if (c.startsWith("type:")) { this.composer.set(this.composer.value + c.slice(5)); this.updateMenu(cx); } // E2E: when the window drops keys
+    else if (c.startsWith("type:")) { this.composer.set(this.composer.value + c.slice(5), this.composer.delegationTarget() ?? {}); this.updateMenu(cx); } // E2E: when the window drops keys
   }
 
   // ---- terminal hand-offs ----------------------------------------------------------
@@ -2003,6 +2080,7 @@ export default class HerdrChat extends View {
     if (this.viewer || this.termbar) return;
     this.contextPublisher?.close();
     owners.delete(this.uid);
+    this.delegation?.close();
     // A sub-agent's host is its parent's: closing its peek or its tab leaves it running.
     if (this.sub || this.conn.hostTerminal()?.parent) {
       this.conn?.close();
@@ -2092,7 +2170,7 @@ export default class HerdrChat extends View {
     const me = this.myPane();
     const m = this.composer.menu;
     // Built here too, not taken from the last render: a window that isn't drawn (locked screen) doesn't render.
-    const rows = buildRows(this.store.items, s);
+    const rows = buildRows(this.store.items, s, this.delegation?.runs ?? []);
     const group = (r) => {
       const open = this.groups.get(r.id) ?? defaultOpen(r);
       return { items: r.items.map((x) => x.id), open, cards: groupCards(r, open, rows.children).map((x) => x.id) };
@@ -2120,9 +2198,10 @@ export default class HerdrChat extends View {
       hasOlder: this.store.hasOlder, held: this.store.held, loadingOlder: this.loadingOlder || Boolean(this.olderWanted),
       expanded: [...this.expanded], full: [...this.full.keys()],
       sticky: this.timeline.sticky, top: Math.round(this.timeline.top), viewH: this.timeline.viewH, scale: uiScale(), rowsAt: this.timeline.rowsAt(), shown: this.timeline.shown,
-      composer: { text: this.composer.value, pills: this.composer.tokens().map((x) => ({ ...x.range, id: x.token.id, label: x.token.label ?? null })), cursor: this.composer.cursor, message: this.composer.message(), chips: this.composer.chips.map((c) => c.path), pending: this.composer.chips.filter((c) => c.pending).length, chipImages: this.composer.chips.map((c) => homeRel(c.path, appHome())), chipSizes: this.composer.chips.map((c) => c.size), focused: this.composer.focused, context: this.composer.context(), history: this.composer.history ? this.composer.history.i : null },
+      composer: { text: this.composer.value, pills: this.composer.tokens().map((x) => ({ ...x.range, id: x.token.id, label: x.token.label ?? null })), cursor: this.composer.cursor, message: this.composer.message(), chips: this.composer.chips.map((c) => c.path), pending: this.composer.chips.filter((c) => c.pending).length, chipImages: this.composer.chips.map((c) => homeRel(c.path, appHome())), chipSizes: this.composer.chips.map((c) => c.size), recoveries: this.composer.recoveries.map(({ id, kind, provider, label, text, images }) => ({ id, kind, provider, label, text, images: images.map((im) => im.path) })), focused: this.composer.focused, context: this.composer.context(), history: this.composer.history ? this.composer.history.i : null },
+      delegationRuns: (this.delegation?.runs ?? []).map(({ id, ts, provider, label, status, progress, result, error }) => ({ id, ts, provider, label, status, progress, result, error })),
       menu: m ? { kind: m.kind, query: m.query, start: m.start ?? null, sel: m.sel, top: m.top ?? 0, count: m.items.length,
-        items: m.items.slice(0, 12).map((x) => (typeof x === "string" ? x : x.name)) } : null,
+        items: m.items.slice(0, 12).map((x) => (typeof x === "string" ? x : x.kind === "provider" ? x.label : x.name)) } : null,
       picker: this.picker ? pickerDump(this.picker) : null,
       closedBy: this.closedBy ?? null, footerTier: this.footerTier ?? null, footerStatuses: this.footerStatuses ?? null, bottomH: this.bottomH ?? null, queueLabels: queueLabels(s).map((x) => x[0]), byeAt: this.byeAt ?? null,
       handoff: this.handoff, transcript: this.transcript, hostHandoff: s.handoff ?? null, conflict: s.conflict ?? null,
@@ -2144,7 +2223,8 @@ export default class HerdrChat extends View {
       // v2 view state
       width: this.width, colW: this.colW(), empty: this.isEmpty(),
       rows: space(rows).map((r) => ({ id: r.id, kind: r.kind, gap: r.gap, slot: r.slot, ...(r.kind === "group" ? group(r) : {}),
-        ...(r.footer ? { footer: r.footer } : {}), ...(r.kind === "item" ? { item: r.item.kind } : {}) })),
+        ...(r.footer ? { footer: r.footer } : {}), ...(r.kind === "item" ? { item: r.item.kind } : {}),
+        ...(r.kind === "delegation" ? { provider: r.run.provider, label: r.run.label, status: r.run.status } : {}) })),
       activity: this.activity(), lastCopy: this.lastCopy ?? null,
       codeBlocks: [...this.codeSel].map(([key, v]) => ({ key, linesW: Math.round(v.linesW), viewW: Math.round(v.viewW), sel: v.sel, focused: Boolean(v.focus?.is_focused?.()) })), lastOpen: this.lastOpen ?? null, editorTerm: this.editorTerm ?? null,
       statusesShown: this.visibleStatuses().map((x) => x.key), statusesHidden: this.prefs.hiddenStatuses, footerChips: this.footerChips ?? null, branch: this.branchShown ?? null,
@@ -2201,7 +2281,7 @@ export default class HerdrChat extends View {
 
   // A new chat: nothing said yet (startup notices don't count).
   isEmpty() {
-    return this.store.loaded && !this.store.hasOlder && !this.store.items.some((it) => it.kind !== "notice") && !this.store.working();
+    return this.store.loaded && !this.store.hasOlder && !this.store.items.some((it) => it.kind !== "notice") && !this.store.working() && !(this.delegation?.runs.length);
   }
 
   // What the activity line says while Pi works or waits.
@@ -2319,6 +2399,7 @@ export default class HerdrChat extends View {
       openFile: (p, line, cx) => this.openFile(p, line, cx), openLink: (url, cx) => this.followMarkdownLink(url, cx), editResend: (it, cx) => this.editResend(it, cx),
       setHover: (id, on, cx) => this.setHover(id, on, cx), svgHover: this.svgHover ?? null,
       setSvgHover: (key, on, cx) => this.setSvgHover(key, on, cx), groupOpen: (id) => this.groups.get(id),
+      stopDelegation: (id, cx) => this.stopDelegation(id, cx),
       groupAnim: (id) => this.groupAnims.get(id) ?? null, groupMeasured: (id, h, cx) => this.groupMeasured(id, h, cx),
       modelName: (m) => this.modelName(m), showCost: this.caps()?.cost !== false,
       children: this.children, color: (fg) => (fg?.startsWith("#") ? fg : theme()[fg] ?? null),
@@ -2358,7 +2439,7 @@ export default class HerdrChat extends View {
     this.renders = (this.renders ?? 0) + 1;
     const t = theme();
     const s = this.store.state;
-    const rows = (this.rows = space(buildRows(this.store.items, s)));
+    const rows = (this.rows = space(buildRows(this.store.items, s, this.delegation?.runs ?? [])));
     this.children = rows.children;
     const c = this.ctx(t);
     const empty = this.isEmpty();
@@ -2378,8 +2459,11 @@ export default class HerdrChat extends View {
     const followKey = keyName("followUp", null);
     const hintText = this.flashText?.text ?? (s.dialog ? (s.dialog.method === "permission" ? "Answer above · Esc denies" : "Answer above · Esc cancels") : working
       ? [sendKey && `${sendKey} ${s.capabilities?.steer === false ? "queues" : "steers"}`, followKey && `${followKey} after this run`, "Esc stops"].filter(Boolean).join(" · ")
-      : this.composer.focused && !this.composer.value ? [sendKey && `${sendKey} sends`, "Shift+Enter new line", "/ commands", "@ files", this.peekMode && "Esc closes"].filter(Boolean).join(" · ") : null);
-    const composer = Popup.new("composer-anchor", this.composer.view(t, { ...c, working, footer, action: (a, cx) => this.action(a, cx) }))
+      : this.composer.focused && !this.composer.value ? [sendKey && `${sendKey} sends`, "Shift+Enter new line", "/ commands", "@ tasks / files", this.peekMode && "Esc closes"].filter(Boolean).join(" · ") : null);
+    const composer = Popup.new("composer-anchor", this.composer.view(t, {
+      ...c, working, footer, action: (a, cx) => this.action(a, cx),
+      restoreRecovery: (id, cx) => this.restoreDelegationRecovery(id, cx),
+    }))
       .anchor("bottom_left").w_full()
       .when(Boolean(menu), (e) => e.content(div().w(this.colW()).pb(8).child(menu)));
     // Its height is in the dump: an open menu must not change it (an overlay, not the flow).

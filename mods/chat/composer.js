@@ -1,4 +1,4 @@
-// The composer: a growing Textarea, its key bindings, the slash and @file
+// The composer: a growing Textarea, its key bindings, the slash and @target/@file
 // menus, image chips and prompt history. The view owns what Enter, Esc and
 // the menus do (main.js `actions`); this keeps the text state and the keys.
 //
@@ -71,6 +71,10 @@ export function rank(name, q) {
 // (`/skill:diagnose`), so the value reads as typed; the pill shows its name.
 export const skillToken = (s) => ({ id: `skill:${s.command}`, text: `/${s.command}`, label: s.name });
 
+// A leading @provider is a route for a new delegated task. Its text keeps the
+// target stable in a recovered draft; the rendered pill makes that routing visible.
+export const delegationToken = (provider, label) => ({ id: `delegation:${provider}`, text: `@${provider}`, label });
+
 // An image chip's thumbnail: a fixed box, so the composer keeps its height while the image loads.
 const THUMB = { w: 64, h: 48 };
 
@@ -85,8 +89,11 @@ export class Composer {
     this.value = "";
     this.cursor = 0; // where the last edit ended: the state has no getter for it
     this.chips = []; // {path, size, label, pending}: `size` as the host reads it (protocol.md v3.7), else null
-    this.menu = null; // {kind: "slash"|"files", query, items, sel, start}
+    this.menu = null; // {kind: "slash"|"mentions"|"files", query, items, sel, start}
     this.history = null; // {list, i, text}
+    this.recoveries = []; // failed/new drafts kept separate when the composer already contains another draft
+    this.nextRecovery = 0;
+    this.pendingDrafts = new Map(); // attachment chips remain owned while a dispatch is in flight
     this.focused = false;
     this.ta.on("change", (_e, cx) => {
       const before = this.value;
@@ -114,9 +121,15 @@ export class Composer {
     this.ta.focus();
   }
 
-  // The text, with its skill commands as pills.
-  set(text) {
+  // The text, with its skill commands as pills. Routing is restored only by
+  // callers that explicitly carry the target into the new value.
+  set(text, { provider = null, label = null } = {}) {
     const tokens = this.skillSpans(text);
+    const targetText = provider ? `@${provider}` : "";
+    if (provider && text.startsWith(targetText) && (text.length === targetText.length || /\s/.test(text[targetText.length] ?? ""))) {
+      tokens.push({ range: { start: 0, end: provider.length + 1 }, token: delegationToken(provider, label ?? `New task · ${provider}`) });
+      tokens.sort((a, b) => a.range.start - b.range.start);
+    }
     this.ta.set_value(tokens.length ? { text, tokens } : text);
     this.value = text;
     this.cursor = text.length;
@@ -138,13 +151,89 @@ export class Composer {
     return this.ta.tokens?.() ?? [];
   }
 
+  delegationPill() {
+    return this.tokens().find((t) => t.range.start === 0 && t.token.id.startsWith("delegation:")) ?? null;
+  }
+
+  delegationTarget() {
+    const pill = this.delegationPill();
+    return pill ? { provider: pill.token.id.slice("delegation:".length), label: pill.token.label } : null;
+  }
+
+  // A draft snapshot keeps the raw text, target, images, and the sendable text
+  // apart so a rejected delegation can be restored without losing its route.
+  draft() {
+    const target = this.delegationTarget();
+    return {
+      ...(target ?? {}),
+      text: this.value,
+      message: this.message(),
+      images: [...this.chips],
+    };
+  }
+
+  hasContent() {
+    return Boolean(this.message().trim() || this.chips.length);
+  }
+
+  hasDraft() {
+    return Boolean(this.delegationTarget() || this.hasContent());
+  }
+
+  holdDraft(draft) {
+    const id = `dispatch-${++this.nextRecovery}`;
+    this.pendingDrafts.set(id, draft);
+    return id;
+  }
+
+  releaseDraft(id) {
+    this.pendingDrafts.delete(id);
+  }
+
+  ownsChip(chip) {
+    if (this.chips.includes(chip)) return true;
+    const drafts = [...this.pendingDrafts.values(), ...this.recoveries];
+    return drafts.some((draft) => draft.images?.includes(chip));
+  }
+
+  restoreDraft(draft) {
+    this.set(draft.text ?? "", { provider: draft.provider, label: draft.label });
+    this.chips = (draft.images ?? []).map((im) => {
+      im.size ??= null;
+      im.label ??= baseName(im.path);
+      im.pending = false;
+      return im;
+    });
+    this.menu = null;
+    this.history = null;
+  }
+
+  addRecovery(draft, kind = "failed") {
+    const recovery = { id: `delegation-recovery-${++this.nextRecovery}`, kind, ...draft };
+    this.recoveries.push(recovery);
+    return recovery;
+  }
+
+  removeRecovery(id) {
+    const i = this.recoveries.findIndex((x) => x.id === id);
+    return i < 0 ? null : this.recoveries.splice(i, 1)[0];
+  }
+
   // What to send: the skill pills become the message's leading `/command`s,
   // in the order they stand, and the rest follows. A pill inside the text
   // leaves its name there; the same skill twice runs once.
   message() {
-    const text = this.value;
-    const pills = this.skillPills();
-    if (!pills.length) return text;
+    const target = this.delegationPill();
+    let text = this.value;
+    let pills = this.skillPills();
+    if (target) {
+      text = text.slice(0, target.range.start) + text.slice(target.range.end);
+      pills = pills.map((p) => ({ ...p, range: {
+        start: p.range.start >= target.range.end ? p.range.start - (target.range.end - target.range.start) : p.range.start,
+        end: p.range.end >= target.range.end ? p.range.end - (target.range.end - target.range.start) : p.range.end,
+      } }));
+    }
+    if (!pills.length) return target ? text.trimStart() : text;
     let rest = "";
     let at = 0;
     for (const { range, token } of pills) {
@@ -188,6 +277,29 @@ export class Composer {
     this.value = this.ta.value();
     this.cursor = start + skillToken(s).text.length + 1;
     this.menu = null;
+  }
+
+  // A provider picked at the start: one removable target pill, then a space.
+  insertDelegation(provider, label) {
+    const m = this.menu;
+    const start = m?.start ?? 0;
+    const end = start + 1 + (m?.query?.length ?? 0);
+    this.ta.set_selected_range({ start, end });
+    this.ta.replace_with_token(delegationToken(provider, label));
+    this.ta.replace(" ");
+    this.value = this.ta.value();
+    this.cursor = start + provider.length + 2;
+    this.menu = null;
+  }
+
+  removeDelegation() {
+    const pill = this.delegationPill();
+    if (!pill) return false;
+    this.ta.set_selected_range(pill.range);
+    this.ta.replace("");
+    this.value = this.ta.value();
+    this.cursor = pill.range.start;
+    return true;
   }
 
   // `pending`: a dropped file the host is still copying (main.js attachImage); it gets the thumbnail's box.
@@ -239,8 +351,8 @@ export class Composer {
   }
 
   // What the text asks for: "/cmd" alone (every command), "/name" being
-  // typed anywhere else (skills only: the rest need the whole message), or
-  // "@query" at the end.
+  // typed anywhere else (skills only: the rest need the whole message), a
+  // leading @provider target, or an @file reference later in the prompt.
   wanted() {
     const v = this.value;
     const inPill = (at) => this.tokens().some((t) => t.range.start <= at && t.range.end > at);
@@ -253,7 +365,10 @@ export class Composer {
       if (!inPill(start)) return { kind: "slash", query: mid[2], start, skillsOnly: true };
     }
     const at = /(^|\s)@([^\s@]*)$/.exec(v);
-    if (at) return { kind: "files", query: at[2] };
+    if (at) {
+      const start = v.length - at[2].length - 1;
+      if (!inPill(start)) return { kind: start === 0 ? "mentions" : "files", query: at[2], start };
+    }
     return null;
   }
 
@@ -264,11 +379,20 @@ export class Composer {
     follow(m);
   }
 
-  // Replace "@query" at the end with "@path ".
+  // Replace the selected "@query" with "@path ", preserving any inline pills.
   insertFile(path) {
-    const v = this.value.replace(/(^|\s)@([^\s@]*)$/, (_m, pre) => `${pre}@${path} `);
-    this.set(v);
+    const m = this.menu ?? this.wanted();
+    const at = /(^|\s)@([^\s@]*)$/.exec(this.value);
+    const query = m?.query ?? at?.[2];
+    const start = m?.start ?? (at ? this.value.length - at[2].length - 1 : null);
+    if (start == null || query == null) return false;
+    const end = start + 1 + query.length;
+    this.ta.set_selected_range({ start, end });
+    this.ta.replace(`@${path} `);
+    this.value = this.ta.value();
+    this.cursor = start + path.length + 2;
     this.menu = null;
+    return true;
   }
 
   // The composer card (visual-v2.md §1): the text, image chips, then the
@@ -292,7 +416,12 @@ export class Composer {
     for (const a of ACTIONS) wrap = wrap.on_action(a, (_e, cx) => c.action(a, cx));
     if (PLATFORM.pasteChords.length) wrap = wrap.on_action("herdrchat_paste", (_e, cx) => this.pasteKey(cx));
     wrap = wrap.child(Textarea.new(this.ta).w_full().px(14).pt(12).pb(4).text_size(14).text_color(t.foreground).bg(alpha(t.background, 0))
-      .token((tok, _cx) => skillPillEl(tok, t)));
+      .token((tok, _cx) => this.pillEl(tok, t)));
+    const recoveries = this.recoveries.map((draft) => h_flex().id(draft.id).px(10).py(4).gap(8).items_center().rounded(7).bg(t.raised)
+      .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(draft.kind === "failed" ? t.blocked : t.dim)
+        .child(`${draft.kind === "failed" ? "Failed new task" : "Saved draft"} · ${draft.label ?? "Message draft"}`))
+      .child(div().id(`delegation-recovery-restore-${draft.id}`).flex_none().cursor_pointer().text_size(11).text_color(t.accent)
+        .on_click((_e, cx) => { cx.stop_propagation(); c.restoreRecovery?.(draft.id, cx); }).child("Restore")));
     const working = c.working;
     const typed = Boolean(this.value.trim() || this.chips.length);
     const stop = working && !typed;
@@ -307,11 +436,23 @@ export class Composer {
       .child(icon(stop ? "square" : "arrow-up", stop ? 11 : 15));
     return v_flex().w_full().rounded(14).border_1().border_color(this.focused ? alpha(t.accent, 0.55) : t.input).bg(t.surface)
       .when(this.focused, (e) => e.shadow_sm())
+      .when(recoveries.length > 0, (e) => e.child(v_flex().px(8).pt(8).gap(4).children(recoveries)))
       .child(wrap)
       .when(chips.length > 0, (e) => e.child(h_flex().px(12).pb(6).gap(6).flex_wrap().children(chips)))
       .child(h_flex().h(42).pl(8).pr(6).gap(4).items_center()
         .child(h_flex().flex_1().min_w(0).gap(2).items_center().overflow_hidden().child(c.footer ?? div())) // clips, never under the button
         .child(btn));
+  }
+
+  pillEl(tok, t) {
+    if (tok.token.id.startsWith("skill:")) return skillPillEl(tok, t);
+    if (!tok.token.id.startsWith("delegation:")) return null;
+    const h = Math.max(18, Math.min(22, Math.round(tok.line_height) - 2));
+    return h_flex().id("delegation-pill").h(h).px(6).gap(5).items_center().rounded(5).text_size(11.5).font_medium()
+      .bg(alpha(t.accent, tok.selected ? 0.3 : 0.18)).text_color(t.accent)
+      .child(icon("sparkles", 11)).child(tok.token.label ?? `New task · ${tok.token.id.slice("delegation:".length)}`)
+      .child(div().id("delegation-pill-remove").cursor_pointer().rounded(3).hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { cx.stop_propagation(); this.removeDelegation(); cx.notify(); }).child(icon("x", 9)));
   }
 }
 
