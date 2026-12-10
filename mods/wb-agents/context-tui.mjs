@@ -6,7 +6,7 @@ import * as fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { contextTerminals, supportedProviderForTerminal } from "./context.js";
 import { getProviderModelMetadata, parseClaudeContextOutput, parseTranscriptLine } from "./context-transcript.mjs";
 
@@ -38,8 +38,80 @@ function json(text) {
   try { return JSON.parse(text); } catch { return null; }
 }
 
+function isObject(value) {
+  return value && typeof value === "object" && !Array.isArray(value);
+}
+
 async function readJson(file) {
   try { return json(await fs.readFile(file, "utf8")); } catch { return null; }
+}
+
+const defaultAppHome = () => path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+
+async function providerModule(name, appHome) {
+  const installed = path.join(appHome, "data", "quartz", "providers", `${name}.mjs`);
+  try {
+    await fs.access(installed);
+    return await import(pathToFileURL(installed).href);
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+  const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../runtime/providers", `${name}.mjs`);
+  return import(pathToFileURL(source).href);
+}
+
+async function providerHistoryContext(home, env) {
+  const appHome = path.resolve(env?.HERDR_APP_HOME || defaultAppHome());
+  const [registry, paths] = await Promise.all([
+    providerModule("registry", appHome),
+    providerModule("history-paths", appHome),
+  ]);
+  const providers = registry.loadProviderRegistry({ appHome });
+  return { appHome, providers, paths };
+}
+
+function contextProviderForRecord(record) {
+  const driver = record?.history?.driver;
+  if (driver === "claude-jsonl") return "claude";
+  if (driver === "codex-jsonl") return "codex";
+  if (driver === "agy-jsonl") return "antigravity";
+  if (driver === "pi-jsonl") return "pi";
+  if (driver === "myflicker-jsonl") return "myflicker";
+  return null;
+}
+
+function providerRoot(record, { home, env, paths }) {
+  const history = record?.history;
+  if (!history) return null;
+  const rootDir = String(history.rootDir ?? "");
+  if (path.isAbsolute(rootDir)) return path.resolve(rootDir);
+  const segments = rootDir.split(/[\\/]+/).filter(Boolean);
+  const override = history.envRoot && typeof env?.[history.envRoot] === "string" && env[history.envRoot]
+    ? env[history.envRoot]
+    : null;
+  if (history.driver === "pi-jsonl") return path.resolve(override || path.join(home, ...segments));
+  if (history.driver === "myflicker-jsonl") {
+    return paths.myflickerProjectsRoot({ home, configHome: override || "", rootDir });
+  }
+  if (override && ["claude-jsonl", "codex-jsonl", "agy-jsonl"].includes(history.driver)) {
+    return path.resolve(override, ...segments.slice(1));
+  }
+  return path.resolve(override || home, ...(override ? [] : segments));
+}
+
+function providerProfileRoot(record, options) {
+  const history = record?.history;
+  const root = providerRoot(record, options);
+  if (!history || !root) return null;
+  if (["claude-jsonl", "codex-jsonl"].includes(history.driver)) {
+    const override = history.envRoot && typeof options.env?.[history.envRoot] === "string" && options.env[history.envRoot]
+      ? options.env[history.envRoot]
+      : null;
+    return path.isAbsolute(history.rootDir)
+      ? path.dirname(root)
+      : path.resolve(override || options.home, ...(override ? [] : String(history.rootDir).split(/[\\/]+/).filter(Boolean).slice(0, -1)));
+  }
+  return root;
 }
 
 function parseSkip(value) {
@@ -47,8 +119,8 @@ function parseSkip(value) {
   return new Set(values.flatMap((part) => String(part ?? "").split(",")).map((item) => item.trim()).filter(Boolean));
 }
 
-function localLiveTerminals(data) {
-  return contextTerminals(Array.isArray(data) ? data : data?.terminals ?? []);
+function localLiveTerminals(data, providerRecords) {
+  return contextTerminals(Array.isArray(data) ? data : data?.terminals ?? [], providerRecords);
 }
 
 function pidsFrom(info) {
@@ -76,15 +148,15 @@ function encodeClaudeProject(cwd) {
   return encoded;
 }
 
-async function findClaudeTranscript(info, pids, configRoot) {
+async function findClaudeTranscript(info, pids, projectsRoot, configRoot) {
   for (const pid of pids) {
     const holder = await readJson(path.join(configRoot, "sessions", `${pid}.json`));
     if (typeof holder?.sessionId !== "string" || !holder.sessionId) continue;
     const rawCwd = holder.cwd || info?.foreground?.cwd || info?.cwd;
     const canonicalCwd = await realPath(rawCwd);
     for (const cwd of new Set([rawCwd, canonicalCwd].filter(Boolean))) {
-      const root = path.join(configRoot, "projects", encodeClaudeProject(cwd));
-      const file = safePath(root, `${holder.sessionId}.jsonl`);
+      const projectDir = safePath(projectsRoot, encodeClaudeProject(cwd));
+      const file = projectDir && safePath(projectDir, `${holder.sessionId}.jsonl`);
       if (file && await statFile(file)) return { file, profileRoot: configRoot };
     }
   }
@@ -97,6 +169,213 @@ async function openFileNames(pids, runner) {
   return result.code === 0
     ? String(result.stdout ?? "").split(/\r?\n/).filter((line) => line.startsWith("n")).map((line) => line.slice(1))
     : [];
+}
+
+function commandTokens(value) {
+  if (Array.isArray(value)) return value.filter((item) => typeof item === "string");
+  if (typeof value !== "string") return [];
+  return [...value.matchAll(/"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|(\S+)/g)]
+    .map((match) => (match[1] ?? match[2] ?? match[3]).replace(/\\(["'\\])/g, "$1"));
+}
+
+function foregroundArgs(info, terminal) {
+  const candidates = [
+    info?.foreground?.argv, info?.argv, terminal?.foreground?.argv, terminal?.argv,
+    info?.foreground?.command, info?.command, terminal?.foreground?.command, terminal?.command,
+  ];
+  const variants = candidates.map(commandTokens).filter((args) => args.length);
+  return variants.find((args) => args.includes("--session") || args.some((arg) => arg.startsWith("--session="))
+    || args.includes("-r") || args.includes("--resume") || args.some((arg) => arg.startsWith("--resume=")))
+    ?? variants[0] ?? [];
+}
+
+function optionValue(args, name) {
+  for (let index = 0; index < args.length; index += 1) {
+    if (args[index] === name) return args[index + 1] ?? null;
+    if (args[index].startsWith(`${name}=`)) return args[index].slice(name.length + 1) || null;
+  }
+  return null;
+}
+
+function resumeId(args) {
+  const index = args.indexOf("-r");
+  return index >= 0 ? args[index + 1] ?? null : optionValue(args, "-r") ?? optionValue(args, "--resume");
+}
+
+function terminalCwd(info, terminal) {
+  const value = info?.foreground?.cwd || info?.cwd || terminal?.foreground?.cwd || terminal?.cwd;
+  return typeof value === "string" && value ? value : null;
+}
+
+async function firstJsonlObject(file) {
+  let handle;
+  try {
+    handle = await fs.open(file, "r");
+    const buffer = Buffer.alloc(64 * 1024);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    const firstLine = buffer.subarray(0, bytesRead).toString("utf8").split(/\r?\n/, 1)[0];
+    return json(firstLine);
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+async function piSessionCwd(file) {
+  const first = await firstJsonlObject(file);
+  return first?.type === "session" && typeof first.cwd === "string" ? first.cwd : null;
+}
+
+async function myflickerLock(file) {
+  const stem = path.basename(file, ".jsonl");
+  let result = null;
+  for (const lockFile of [path.join(path.dirname(file), `${stem}.lock`), `${file}.lock`]) {
+    const lock = await readJson(lockFile);
+    if (lock && typeof lock === "object" && !Array.isArray(lock)) result = { ...result, ...lock };
+  }
+  return result;
+}
+
+async function myflickerLockCwd(file) {
+  const lock = await myflickerLock(file);
+  return typeof lock?.cwd === "string" && lock.cwd.trim() ? lock.cwd : null;
+}
+
+function lockMatchesPids(lock, pids) {
+  const processId = Number(lock?.processId);
+  return Number.isSafeInteger(processId) && processId > 0 && pids.includes(processId);
+}
+
+async function myflickerLockedTranscripts(projectDirs, cwd, pids) {
+  const targetCwd = await realPath(cwd);
+  const matches = [];
+  for (const projectDir of projectDirs) {
+    let entries;
+    try { entries = await fs.readdir(projectDir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+      const file = path.join(projectDir, entry.name);
+      const lock = await myflickerLock(file);
+      if (!lockMatchesPids(lock, pids) || typeof lock.cwd !== "string" || await realPath(lock.cwd) !== targetCwd) continue;
+      matches.push(file);
+    }
+  }
+  return matches;
+}
+
+async function matchingOpenedTranscript(names, root, cwd, kind) {
+  if (!cwd) return null;
+  const prefix = path.resolve(root) + path.sep;
+  const targetCwd = await realPath(cwd);
+  const matches = [];
+  for (const name of new Set(names.map((file) => path.resolve(file)))) {
+    if (!name.startsWith(prefix) || !name.endsWith(".jsonl") || !await statFile(name)) continue;
+    const transcriptCwd = kind === "pi" ? await piSessionCwd(name) : await myflickerLockCwd(name);
+    if (transcriptCwd && await realPath(transcriptCwd) !== targetCwd) continue;
+    if (kind === "pi" && !transcriptCwd) continue;
+    matches.push(name);
+  }
+  return matches.length === 1 ? matches[0] : null;
+}
+
+async function piTranscriptsForCwd(root, cwd) {
+  let directories;
+  try { directories = await fs.readdir(root, { withFileTypes: true }); } catch { return []; }
+  const targetCwd = await realPath(cwd);
+  const matches = [];
+  for (const directory of directories) {
+    if (!directory.isDirectory() || !directory.name.startsWith("--") || !directory.name.endsWith("--")) continue;
+    const projectDir = safePath(root, directory.name);
+    if (!projectDir) continue;
+    let entries;
+    try { entries = await fs.readdir(projectDir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+      const file = path.join(projectDir, entry.name);
+      const sessionCwd = await piSessionCwd(file);
+      if (sessionCwd && await realPath(sessionCwd) === targetCwd) matches.push(file);
+    }
+  }
+  return matches;
+}
+
+async function findPiTranscript(terminal, info, pids, root, cwd, runner, allowCwdFallback) {
+  const args = foregroundArgs(info, terminal);
+  const requested = optionValue(args, "--session");
+  if (requested) {
+    const file = path.isAbsolute(requested) ? requested : path.resolve(cwd || process.cwd(), requested);
+    if (await statFile(file)) return { file, profileRoot: root };
+    return null;
+  }
+  const names = await openFileNames(pids, runner);
+  let file = await matchingOpenedTranscript(names, root, cwd, "pi");
+  if (!file && allowCwdFallback) {
+    const matches = await piTranscriptsForCwd(root, cwd);
+    if (matches.length === 1) [file] = matches;
+  }
+  return file ? { file, profileRoot: root } : null;
+}
+
+async function findMyFlickerTranscript(terminal, info, pids, record, root, cwd, env, home, paths, runner) {
+  if (!cwd) return null;
+  const args = foregroundArgs(info, terminal);
+  const id = resumeId(args);
+  const history = record.history;
+  const override = history.envRoot && typeof env?.[history.envRoot] === "string" && env[history.envRoot]
+    ? env[history.envRoot]
+    : undefined;
+  const options = {
+    home,
+    configHome: override || "",
+    rootDir: history.rootDir,
+    alternateRootDirs: history.alternateRootDirs ?? [],
+  };
+  const projectDirs = paths.myflickerProjectDirs(cwd, options);
+  if (path.isAbsolute(id ?? "") && id.endsWith(".jsonl")) {
+    const file = path.resolve(id);
+    if (!projectDirs.some((projectDir) => file.startsWith(path.resolve(projectDir) + path.sep)) || !await statFile(file)) return null;
+    const lock = await myflickerLock(file);
+    if (lock?.cwd && await realPath(lock.cwd) !== await realPath(cwd)) return null;
+    return { file, profileRoot: root };
+  }
+  if (id) {
+    if (/[\\/\0]/.test(id) || id === "." || id === "..") return null;
+    const files = [];
+    for (const projectDir of projectDirs) {
+      const file = safePath(projectDir, `${id}.jsonl`);
+      if (file && await statFile(file)) files.push(file);
+    }
+    const verified = [];
+    for (const file of files) {
+      const lockedCwd = await myflickerLockCwd(file);
+      if (!lockedCwd || await realPath(lockedCwd) === await realPath(cwd)) verified.push(file);
+    }
+    if (verified.length === 1) return { file: verified[0], profileRoot: root };
+    if (verified.length > 1) {
+      const pidMatches = [];
+      for (const file of verified) {
+        const lock = await myflickerLock(file);
+        if (lockMatchesPids(lock, pids) && typeof lock.cwd === "string" && await realPath(lock.cwd) === await realPath(cwd)) {
+          pidMatches.push(file);
+        }
+      }
+      if (pidMatches.length === 1) return { file: pidMatches[0], profileRoot: root };
+      const opened = new Set((await openFileNames(pids, runner)).map((file) => path.resolve(file)));
+      const active = verified.filter((file) => opened.has(file));
+      if (active.length === 1) return { file: active[0], profileRoot: root };
+    }
+    return null;
+  }
+  const locked = await myflickerLockedTranscripts(projectDirs, cwd, pids);
+  if (locked.length === 1) return { file: locked[0], profileRoot: root };
+  const names = await openFileNames(pids, runner);
+  const matches = new Set();
+  for (const projectDir of projectDirs) {
+    const file = await matchingOpenedTranscript(names, projectDir, cwd, "myflicker");
+    if (file) matches.add(file);
+  }
+  return matches.size === 1 ? { file: [...matches][0], profileRoot: root } : null;
 }
 
 function codexRollout(names, codexRoot) {
@@ -119,10 +398,6 @@ function antigravityDatabase(names, geminiRoot) {
 function antigravityTranscript(profileRoot, id) {
   const file = safePath(profileRoot, "brain", id, ".system_generated", "logs", "transcript.jsonl");
   return file ? { file, profileRoot } : null;
-}
-
-function codexHome(home, env) {
-  return path.resolve(env?.CODEX_HOME || path.join(home, ".codex"));
 }
 
 function codexIdTime(id) {
@@ -313,8 +588,102 @@ function mergeReading(previous, row) {
       if (explicit) next.contextWindowExplicit = true;
       else delete next.contextWindowExplicit;
     }
+  } else if (Object.hasOwn(row, "contextWindow") && row.contextWindow == null && next.contextWindow == null) {
+    next.contextWindow = null;
   }
   return Object.keys(next).length ? next : previous;
+}
+
+function finiteNonnegative(value) {
+  if (value == null || value === "" || typeof value === "boolean") return null;
+  const parsed = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function firstNonnegative(...values) {
+  for (const value of values) {
+    const parsed = finiteNonnegative(value);
+    if (parsed != null) return parsed;
+  }
+  return null;
+}
+
+function modelId(value) {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function parseJsonLine(line) {
+  if (isObject(line)) return line;
+  if (typeof line !== "string") return null;
+  try { return json(line); } catch { return null; }
+}
+
+function usageTokens(usage, provider) {
+  if (!isObject(usage)) return null;
+  const pi = provider === "pi";
+  const input = firstNonnegative(pi ? usage.input : usage.input_tokens, pi ? usage.input_tokens : null);
+  const cacheRead = firstNonnegative(pi ? usage.cacheRead : usage.cache_read_input_tokens, pi ? usage.cache_read_input_tokens : null);
+  const cacheWrite = firstNonnegative(pi ? usage.cacheWrite : usage.cache_creation_input_tokens, pi ? usage.cache_creation_input_tokens : null);
+  if (input == null && cacheRead == null && cacheWrite == null) return null;
+  return (input ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0);
+}
+
+function explicitWindow(entry, metadata, usage) {
+  return firstNonnegative(
+    entry?.window, entry?.contextWindow, entry?.context_window, entry?.model_context_window,
+    metadata?.window, metadata?.contextWindow, metadata?.context_window, metadata?.model_context_window,
+    usage?.contextWindow, usage?.context_window, usage?.model_context_window,
+  );
+}
+
+function providerReading(provider, tokens, model, window, options = {}) {
+  const metadata = getProviderModelMetadata(provider, model, options);
+  return {
+    tokens,
+    model: metadata.model,
+    contextWindow: firstNonnegative(window, metadata.contextWindow),
+    ...(window != null ? { contextWindowExplicit: true } : {}),
+  };
+}
+
+function parseAdditionalTranscriptLine(provider, line, options) {
+  const entry = parseJsonLine(line);
+  if (!entry) return null;
+  const metadata = isObject(entry.metadata) ? entry.metadata : null;
+
+  if (provider === "pi") {
+    if (entry.type !== "message") return null;
+    const message = isObject(entry.message) ? entry.message : null;
+    if ((message?.role ?? entry.role) !== "assistant") return null;
+    const usage = isObject(message?.usage) ? message.usage : entry.usage;
+    const model = modelId(message?.model ?? entry.model);
+    const tokens = usageTokens(usage, "pi");
+    const window = explicitWindow(entry, metadata, usage);
+    if (tokens == null && window == null && !model) return null;
+    if (tokens == null && window == null) return null;
+    return providerReading("pi", tokens, model, window, options);
+  }
+
+  if (provider !== "myflicker") return null;
+  const normalizedType = String(entry.type ?? "").toLowerCase();
+  const model = modelId(entry.model ?? entry.modelId ?? metadata?.model ?? metadata?.modelId);
+  const usage = isObject(entry.usage) ? entry.usage : isObject(metadata?.usage) ? metadata.usage : null;
+  const window = explicitWindow(entry, metadata, usage);
+  if (normalizedType === "message") {
+    if (String(entry.role ?? "").toLowerCase() !== "assistant") return null;
+    const tokens = usageTokens(usage, "myflicker");
+    if (tokens == null && window == null) return null;
+    return providerReading("myflicker", tokens, model, window, options);
+  }
+  if (normalizedType !== "turn-metadata" && normalizedType !== "turn_metadata") return null;
+  const tokens = usageTokens(usage, "myflicker");
+  if (tokens == null && window == null) return null;
+  return providerReading("myflicker", tokens, model, window, options);
+}
+
+function parseContextTranscriptLine(provider, line, options) {
+  if (provider === "pi" || provider === "myflicker") return parseAdditionalTranscriptLine(provider, line, options);
+  return parseTranscriptLine(provider, line, options);
 }
 
 /** Stream complete JSONL records. The cache offset stays before any partial last line. */
@@ -339,7 +708,7 @@ export async function readTranscriptIncrementally(file, provider, files, parserO
     let lineChunks = [];
     const applyLine = (line) => {
       let row;
-      try { row = parseTranscriptLine(provider, line, parserOptions); } catch { return; }
+      try { row = parseContextTranscriptLine(provider, line, parserOptions); } catch { return; }
       if (!row) return;
       if (row.model && !row.contextWindow) {
         const metadata = getProviderModelMetadata(provider, row.model, parserOptions);
@@ -420,17 +789,51 @@ function contextReading(state) {
   return { pct: Math.round(Math.min(100, used / window * 100) * 10) / 10, used, window };
 }
 
-async function parserOptions(provider, transcript, home, env) {
+function piModelCatalog(value) {
+  if (!isObject(value)) return value;
+  const models = Array.isArray(value.models) ? value.models : [];
+  const providers = isObject(value.providers) ? value.providers : {};
+  const entries = [...models];
+  for (const [providerId, provider] of Object.entries(providers)) {
+    const providerModels = Array.isArray(provider?.models)
+      ? provider.models
+      : isObject(provider?.models)
+        ? Object.entries(provider.models).map(([id, model]) => ({ ...(isObject(model) ? model : {}), id }))
+        : [];
+    for (const model of providerModels) {
+      if (!isObject(model)) continue;
+      entries.push(model);
+      const id = model.id ?? model.slug ?? model.model;
+      if (typeof id === "string" && !id.includes("/")) entries.push({ ...model, id: `${providerId}/${id}` });
+    }
+  }
+  return entries.length ? { models: entries } : value;
+}
+
+async function parserOptions(provider, transcript, home) {
   if (provider === "claude") {
-    const configRoot = path.resolve(env?.CLAUDE_CONFIG_DIR || path.join(home, ".claude"));
+    const configRoot = transcript.profileRoot;
     const claudeSettings = await readJson(path.join(configRoot, "settings.json"));
     const modelCatalog = await readJson(path.join(configRoot, "cache", "model-capabilities.json"));
     return { ...(claudeSettings ? { claudeSettings } : {}), ...(modelCatalog ? { modelCatalog } : {}) };
   }
   if (provider === "codex") {
-    const codexModelsCache = await readJson(path.join(codexHome(home, env), "models_cache.json"));
+    const codexModelsCache = await readJson(path.join(transcript.profileRoot, "models_cache.json"));
     return codexModelsCache ? { codexModelsCache } : {};
   }
+  if (provider === "pi") {
+    const candidates = [
+      path.join(path.dirname(transcript.profileRoot), "models.json"),
+      path.join(home, ".pi", "agent", "models.json"),
+    ];
+    let catalog = null;
+    for (const candidate of new Set(candidates)) {
+      catalog = await readJson(candidate);
+      if (catalog) break;
+    }
+    return catalog ? { modelCatalog: piModelCatalog(catalog) } : {};
+  }
+  if (provider !== "antigravity") return {};
   const antigravitySettings = await readJson(path.join(transcript.profileRoot, "settings.json")) ??
     await readJson(path.join(home, ".gemini", "settings.json"));
   return antigravitySettings ? { antigravitySettings } : {};
@@ -447,44 +850,97 @@ export async function collectTuiReadings({
   const list = await command(runner, "hc", ["ls", "--json"]);
   if (list.code !== 0) return { readings: {} };
   const skipped = parseSkip(skip);
-  const terminals = localLiveTerminals(json(list.stdout)).filter((terminal) => !skipped.has(terminal.address));
+  const historyContext = await providerHistoryContext(path.resolve(home), env);
+  const providers = historyContext.providers.flatMap((record) => {
+    const provider = contextProviderForRecord(record);
+    const options = { home: path.resolve(home), env, paths: historyContext.paths };
+    const root = provider ? providerRoot(record, options) : null;
+    const profileRoot = provider && root ? providerProfileRoot(record, options) : null;
+    return provider && root && profileRoot ? [{ provider, record, root, profileRoot }] : [];
+  });
+  const allTerminals = localLiveTerminals(json(list.stdout), historyContext.providers);
+  const terminals = allTerminals.filter((terminal) => !skipped.has(terminal.address));
   if (!terminals.length) return { readings: {} };
 
   const homePath = path.resolve(home);
-  const claudeRoot = path.resolve(env?.CLAUDE_CONFIG_DIR || path.join(homePath, ".claude"));
-  const codexRoot = codexHome(homePath, env);
-  const geminiRoot = path.join(homePath, ".gemini");
   const contexts = [];
   for (const terminal of terminals) {
-    const provider = supportedProviderForTerminal(terminal);
+    const detectedProvider = supportedProviderForTerminal(terminal, historyContext.providers);
+    const providerConfig = providers.find((item) => item.provider === detectedProvider || item.record.id === detectedProvider);
+    if (!providerConfig) continue;
+    const { provider, record, root, profileRoot } = providerConfig;
     const result = await command(runner, "hc", ["get", terminal.address, "--json"]);
     const info = result.code === 0 ? json(result.stdout) : null;
     if (!info) continue;
-    const pids = pidsFrom(info);
+    contexts.push({
+      terminal,
+      provider,
+      record,
+      root,
+      profileRoot,
+      info,
+      pids: pidsFrom(info),
+      cwd: terminalCwd(info, terminal),
+      transcript: null,
+    });
+  }
+
+  const piAddressesByCwd = new Map();
+  let hasUnlocatedSkippedPi = false;
+  for (const terminal of allTerminals) {
+    const detectedProvider = supportedProviderForTerminal(terminal, historyContext.providers);
+    const providerConfig = providers.find((item) => item.provider === detectedProvider || item.record.id === detectedProvider);
+    if (providerConfig?.provider !== "pi") continue;
+    const cwd = terminalCwd({}, terminal);
+    if (!cwd) {
+      if (skipped.has(terminal.address)) hasUnlocatedSkippedPi = true;
+      continue;
+    }
+    const canonicalCwd = await realPath(cwd);
+    if (!piAddressesByCwd.has(canonicalCwd)) piAddressesByCwd.set(canonicalCwd, new Set());
+    piAddressesByCwd.get(canonicalCwd).add(terminal.address);
+  }
+  for (const context of contexts) {
+    if (context.provider !== "pi" || !context.cwd) continue;
+    const cwd = await realPath(context.cwd);
+    context.canonicalCwd = cwd;
+    if (!piAddressesByCwd.has(cwd)) piAddressesByCwd.set(cwd, new Set());
+    piAddressesByCwd.get(cwd).add(context.terminal.address);
+  }
+
+  for (const context of contexts) {
+    const { terminal, provider, root, profileRoot, info, pids, cwd } = context;
     let transcript = null;
     if (provider === "claude") {
-      transcript = await findClaudeTranscript(info, pids, claudeRoot);
+      transcript = await findClaudeTranscript(info, pids, root, profileRoot);
+    } else if (provider === "pi") {
+      transcript = await findPiTranscript(terminal, info, pids, root, cwd, runner,
+        !hasUnlocatedSkippedPi && piAddressesByCwd.get(context.canonicalCwd)?.size === 1);
+    } else if (provider === "myflicker") {
+      transcript = await findMyFlickerTranscript(terminal, info, pids, context.record, root, cwd, env, homePath, historyContext.paths, runner);
     } else {
       const names = await openFileNames(pids, runner);
       if (provider === "codex") {
-        const file = codexRollout(names, codexRoot);
-        if (file) transcript = { file, profileRoot: codexRoot };
+        const file = codexRollout(names, root);
+        if (file) transcript = { file, profileRoot };
       } else {
-        const opened = antigravityDatabase(names, geminiRoot);
+        const opened = antigravityDatabase(names, profileRoot);
         if (opened) transcript = antigravityTranscript(opened.profileRoot, opened.id);
       }
     }
-    contexts.push({ terminal, provider, info, transcript });
+    context.transcript = transcript;
   }
 
   const unresolvedCodex = contexts.some((item) => item.provider === "codex" && !item.transcript);
   if (unresolvedCodex) {
-    const fallbacks = await codexFallbacks(codexRoot, contexts);
+    const root = contexts.find((item) => item.provider === "codex")?.profileRoot;
+    const fallbacks = root ? await codexFallbacks(root, contexts) : new Map();
     for (const context of contexts) if (context.provider === "codex" && !context.transcript) context.transcript = fallbacks.get(context.terminal.address) ?? null;
   }
   const unresolvedAgy = contexts.some((item) => item.provider === "antigravity" && !item.transcript);
   if (unresolvedAgy) {
-    const fallbacks = await antigravityFallbacks(geminiRoot, contexts);
+    const root = contexts.find((item) => item.provider === "antigravity")?.profileRoot;
+    const fallbacks = root ? await antigravityFallbacks(root, contexts) : new Map();
     for (const context of contexts) if (context.provider === "antigravity" && !context.transcript) context.transcript = fallbacks.get(context.terminal.address) ?? null;
   }
 
@@ -494,7 +950,7 @@ export async function collectTuiReadings({
   let changed = false;
   for (const context of contexts) {
     if (!context.transcript) continue;
-    const options = await parserOptions(context.provider, context.transcript, homePath, env);
+    const options = await parserOptions(context.provider, context.transcript, homePath);
     const file = path.resolve(context.transcript.file);
     const before = state.files[file];
     const parsed = await readTranscriptIncrementally(context.transcript.file, context.provider, state.files, options);

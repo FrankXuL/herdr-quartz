@@ -77,29 +77,112 @@ export function contextPresentation(reading) {
   return { percent, level, tooltip };
 }
 
-const PROVIDER = {
-  claude: "claude",
-  "claude-code": "claude",
-  codex: "codex",
-  antigravity: "antigravity",
-  agy: "antigravity",
-};
+const BUILTIN_PROVIDER = new Map([
+  ["claude", "claude"],
+  ["claude-code", "claude"],
+  ["codex", "codex"],
+  ["antigravity", "antigravity"],
+  ["agy", "antigravity"],
+  ["pi", "pi"],
+  ["pi-coding-agent", "pi"],
+  ["myflicker", "myflicker"],
+]);
 
-/** Match context-tui.mjs's provider list and field precedence. */
-export function supportedProviderForTerminal(terminal) {
-  for (const value of [terminal?.agent, terminal?.status?.app, terminal?.app, terminal?.program?.key]) {
-    const provider = typeof value === "string" ? PROVIDER[value.toLowerCase()] : null;
+function executable(value) {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const path = value.trim().replace(/\\/g, "/").toLowerCase();
+  const at = path.lastIndexOf("/");
+  const basename = path.slice(at + 1).replace(/\.(?:exe|cmd|bat)$/i, "");
+  return { path, basename, hasPath: at >= 0 };
+}
+
+function firstCommandToken(value) {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const match = /^(?:"([^\"]+)"|'([^']+)'|(\S+))/.exec(value.trim());
+  return match?.[1] ?? match?.[2] ?? match?.[3] ?? null;
+}
+
+function executableMatches(candidate, configured) {
+  if (!candidate || !configured) return false;
+  if (candidate.path === configured.path) return true;
+  return (!candidate.hasPath || !configured.hasPath) && candidate.basename === configured.basename;
+}
+
+function commandLineStartsWith(value, configured) {
+  if (typeof value !== "string" || !configured) return false;
+  const line = value.trim().replace(/\\/g, "/").toLowerCase();
+  const path = configured.path;
+  for (const prefix of [path, `"${path}"`, `'${path}'`]) {
+    if (line.startsWith(prefix) && (line.length === prefix.length || /\s/.test(line[prefix.length]))) return true;
+  }
+  return false;
+}
+
+function registeredProviderForExecutable(candidate, providers) {
+  const builtin = candidate?.basename ? BUILTIN_PROVIDER.get(candidate.basename) : null;
+  if (builtin) return builtin;
+  const record = providers.find((provider) =>
+    [provider?.command, provider?.resolvedCommand].some((value) => executableMatches(candidate, executable(value))));
+  return typeof record?.id === "string" && record.id.trim() ? record.id.trim() : null;
+}
+
+function registeredProviderForCommandLine(value, providers) {
+  const record = providers.find((provider) =>
+    [provider?.command, provider?.resolvedCommand].some((configured) => commandLineStartsWith(value, executable(configured))));
+  if (typeof record?.id === "string" && record.id.trim()) return record.id.trim();
+  return registeredProviderForExecutable(executable(firstCommandToken(value)), providers);
+}
+
+function providerFromName(value, providers) {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const name = value.trim().toLowerCase();
+  const builtin = BUILTIN_PROVIDER.get(name);
+  if (builtin) return builtin;
+  const byId = providers.find((provider) =>
+    [provider?.id, provider?.herdrApp].some((candidate) => typeof candidate === "string" && candidate.trim().toLowerCase() === name));
+  if (typeof byId?.id === "string" && byId.id.trim()) return byId.id.trim();
+  const candidate = executable(value);
+  return registeredProviderForExecutable(candidate, providers);
+}
+
+function providerFromCommand(terminal, providers) {
+  const program = terminal?.program;
+  const values = [
+    { value: typeof program === "string" ? program : null, kind: "commandLine" },
+    { value: program?.command, kind: "commandLine" },
+    { value: program?.path, kind: "executable" },
+    { value: program?.executable, kind: "executable" },
+    { value: program?.name, kind: "executable" },
+    { value: terminal?.foreground?.command, kind: "commandLine" },
+    { value: terminal?.command, kind: "commandLine" },
+    { value: terminal?.foreground?.argv?.[0], kind: "executable" },
+    { value: terminal?.argv?.[0], kind: "executable" },
+  ];
+  for (const { value, kind } of values) {
+    const provider = kind === "executable"
+      ? registeredProviderForExecutable(executable(value), providers)
+      : registeredProviderForCommandLine(value, providers);
     if (provider) return provider;
   }
   return null;
 }
 
+/** Match builtin providers or a record from Herdr's shared Registry cache. */
+export function supportedProviderForTerminal(terminal, providerRecords = []) {
+  const providers = Array.isArray(providerRecords) ? providerRecords : [];
+  for (const value of [terminal?.agent, terminal?.status?.app, terminal?.app, terminal?.provider, terminal?.program?.key]) {
+    const provider = providerFromName(value, providers);
+    if (provider) return provider;
+  }
+  return providerFromCommand(terminal, providers);
+}
+
 /** Live, local terminals for which context-tui.mjs has a reader. */
-export function contextTerminals(terminals = []) {
+export function contextTerminals(terminals = [], providerRecords = []) {
   const seen = new Set();
   return terminals.filter((terminal) => {
     const address = terminal?.address;
-    if (terminal?.state !== "live" || typeof address !== "string" || !address || address.includes("/") || !supportedProviderForTerminal(terminal) || seen.has(address)) return false;
+    if (terminal?.state !== "live" || typeof address !== "string" || !address || address.includes("/") || !supportedProviderForTerminal(terminal, providerRecords) || seen.has(address)) return false;
     seen.add(address);
     return true;
   });

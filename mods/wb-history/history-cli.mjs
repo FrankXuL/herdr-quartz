@@ -11,10 +11,72 @@ import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const execFile = promisify(nodeExecFile);
-const PROVIDERS = new Set(["claude", "codex", "agy"]);
+const HISTORY_DRIVERS = new Set(["claude-jsonl", "codex-jsonl", "agy-jsonl", "pi-jsonl", "myflicker-jsonl"]);
 const MAX_FIRST_MESSAGE = 200;
 const MAX_PREVIEW_TEXT = 1600;
 const MAX_INDEX_BYTES = 2 * 1024 * 1024;
+
+const defaultAppHome = () => path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+
+async function providerModule(name, appHome) {
+  const installed = path.join(appHome, "data", "quartz", "providers", `${name}.mjs`);
+  try {
+    await fs.access(installed);
+    return await import(pathToFileURL(installed).href);
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+  const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../runtime/providers", `${name}.mjs`);
+  return import(pathToFileURL(source).href);
+}
+
+async function providerContext(appHome = defaultAppHome()) {
+  const [registry, paths] = await Promise.all([
+    providerModule("registry", appHome),
+    providerModule("history-paths", appHome),
+  ]);
+  return { appHome, providers: registry.providerStatuses({ appHome }), paths };
+}
+
+function historyProviders(providers) {
+  return providers.filter((provider) => HISTORY_DRIVERS.has(provider.history?.driver));
+}
+
+function historyRoot(provider, { home, env, paths }) {
+  const history = provider.history;
+  const rootDir = String(history.rootDir ?? "");
+  const segments = rootDir.split(/[\\/]+/).filter(Boolean);
+  const override = history.envRoot && typeof env[history.envRoot] === "string" && env[history.envRoot]
+    ? env[history.envRoot]
+    : null;
+  if (path.isAbsolute(rootDir)) return path.resolve(rootDir);
+  if (history.driver === "pi-jsonl") return path.resolve(override || path.join(home, ...segments));
+  if (history.driver === "myflicker-jsonl") return paths.myflickerProjectsRoot({ home, configHome: override, rootDir });
+  if (override) {
+    if (["claude-jsonl", "codex-jsonl", "agy-jsonl"].includes(history.driver)) {
+      return path.resolve(override, ...segments.slice(1));
+    }
+    return path.resolve(override);
+  }
+  return path.resolve(home, ...segments);
+}
+
+function historyRoots(provider, options) {
+  const primary = historyRoot(provider, options);
+  const history = provider.history;
+  if (provider.id !== "myflicker" || history.driver !== "myflicker-jsonl" || history.rootDir !== ".myflicker/projects") {
+    return [primary];
+  }
+  const override = history.envRoot && typeof options.env[history.envRoot] === "string" && options.env[history.envRoot]
+    ? options.env[history.envRoot]
+    : null;
+  return options.paths.myflickerProjectsRoots({
+    home: options.home,
+    configHome: override,
+    rootDir: history.rootDir,
+    alternateRootDirs: history.alternateRootDirs ?? [],
+  });
+}
 
 function json(value) {
   try { return JSON.parse(value); } catch { return null; }
@@ -292,6 +354,83 @@ async function readAgy(file, retain) {
   return { ...collector, title: typeof title === "string" && title.trim() ? title.trim() : null, cwd, updatedAt };
 }
 
+export function parsePiTurn(row) {
+  if (row.type !== "message") return null;
+  const message = object(row.message) ?? {};
+  if (!["user", "assistant"].includes(message.role)) return null;
+  const text = textOf(message.content ?? row.content).trim();
+  return text ? { role: message.role, text, key: typeof message.responseId === "string" ? `pi:${message.responseId}` : null } : null;
+}
+
+async function readPi(file, retain) {
+  const collector = makeTurnCollector(retain);
+  let id = null;
+  let title = null;
+  let cwd = null;
+  let updatedAt = null;
+  for await (const row of jsonl(file)) {
+    if (row.type === "session") {
+      if (!cwd && typeof row.cwd === "string") cwd = row.cwd;
+      if (!id && typeof row.id === "string") id = row.id;
+      title ??= row.name ?? row.title ?? null;
+    }
+    const rowUpdatedAt = timestamp(row.timestamp);
+    if (rowUpdatedAt != null) updatedAt = Math.max(updatedAt ?? 0, rowUpdatedAt);
+    const turn = parsePiTurn(row);
+    if (turn) collector.add(turn.role, turn.text, turn.key);
+  }
+  return {
+    ...collector,
+    id,
+    title: typeof title === "string" && title.trim() ? title.trim() : null,
+    cwd,
+    updatedAt,
+  };
+}
+
+async function readPiSessionMeta(file) {
+  for await (const row of jsonl(file)) {
+    if (row.type !== "session") continue;
+    return {
+      id: typeof row.id === "string" ? row.id : null,
+      cwd: typeof row.cwd === "string" ? row.cwd : null,
+    };
+  }
+  return { id: null, cwd: null };
+}
+
+export function parseMyFlickerTurn(row) {
+  if (row.type !== "message" || !["user", "assistant"].includes(row.role)
+    || row.isMeta === true || row.isCompactSummary === true) return null;
+  const text = (typeof row.text === "string" ? row.text : textOf(row.content)).trim();
+  if (!text) return null;
+  const id = row.messageId ?? row.uuid ?? row.id;
+  return { role: row.role, text, key: typeof id === "string" ? `myflicker:${id}` : null };
+}
+
+async function readMyFlicker(file, retain) {
+  const collector = makeTurnCollector(retain);
+  let title = null;
+  let cwd = null;
+  let updatedAt = null;
+  for await (const row of jsonl(file)) {
+    if (!cwd && typeof row.cwd === "string") cwd = row.cwd;
+    const generatedTitle = object(row.meta)?.generatedTitle;
+    if (row.type === "custom-title" && typeof generatedTitle === "string" && generatedTitle.trim()) title = generatedTitle.trim();
+    else if (!title) title = row.title ?? row.customTitle ?? row.custom_title ?? null;
+    const rowUpdatedAt = timestamp(row.timestamp ?? row.occurredAt);
+    if (rowUpdatedAt != null) updatedAt = Math.max(updatedAt ?? 0, rowUpdatedAt);
+    const turn = parseMyFlickerTurn(row);
+    if (turn) collector.add(turn.role, turn.text, turn.key);
+  }
+  return {
+    ...collector,
+    title: typeof title === "string" && title.trim() ? title.trim() : null,
+    cwd,
+    updatedAt,
+  };
+}
+
 async function statUpdatedAt(file) {
   try { return (await fs.stat(file)).mtimeMs; } catch { return 0; }
 }
@@ -302,6 +441,7 @@ async function defaultRunCommand(command, args, options = {}) {
       encoding: "utf8",
       timeout: options.timeout ?? 2500,
       maxBuffer: options.maxBuffer ?? 2 * 1024 * 1024,
+      ...(options.env ? { env: options.env } : {}),
       ...(options.cwd ? { cwd: options.cwd } : {}),
     });
     return { code: 0, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
@@ -325,8 +465,8 @@ function parseAgyList(stdout) {
   return rows;
 }
 
-async function listClaude(cwd, configRoot) {
-  const projectDir = path.join(configRoot, "projects", encodeClaudeProject(cwd));
+async function listClaude(cwd, projectsRoot, provider = "claude") {
+  const projectDir = path.join(projectsRoot, encodeClaudeProject(cwd));
   let entries;
   try { entries = await fs.readdir(projectDir, { withFileTypes: true }); } catch { return []; }
   const sessions = [];
@@ -339,7 +479,7 @@ async function listClaude(cwd, configRoot) {
     const id = entry.name.slice(0, -".jsonl".length);
     sessions.push({
       id,
-      provider: "claude",
+      provider,
       cwd,
       title: data.title,
       firstMessage: trimText(data.firstMessage, MAX_FIRST_MESSAGE),
@@ -394,8 +534,8 @@ function codexIdFromPath(file) {
   return /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(file)?.[1] ?? null;
 }
 
-async function listCodex(cwd, codexRoot) {
-  const sessionsRoot = path.join(codexRoot, "sessions");
+async function listCodex(cwd, sessionsRoot, provider = "codex") {
+  const codexRoot = path.dirname(sessionsRoot);
   const [index, files] = await Promise.all([readCodexIndex(codexRoot), findCodexRollouts(sessionsRoot)]);
   const sessions = [];
   for (const sessionRef of files) {
@@ -408,7 +548,7 @@ async function listCodex(cwd, codexRoot) {
     const mtime = await statUpdatedAt(sessionRef);
     sessions.push({
       id,
-      provider: "codex",
+      provider,
       cwd,
       title: data.title ?? indexed?.title ?? null,
       firstMessage: trimText(data.firstMessage, MAX_FIRST_MESSAGE),
@@ -598,7 +738,12 @@ function agyTranscriptPath(profileRoot, id) {
   return [path.join(base, "transcript_full.jsonl"), path.join(base, "transcript.jsonl")];
 }
 
-async function listAgy(cwd, geminiRoot, runCommand = defaultRunCommand) {
+async function listAgy(cwd, geminiRoot, {
+  runCommand = defaultRunCommand,
+  provider = "agy",
+  command = "agy",
+  env = process.env,
+} = {}) {
   const sessions = [];
   const candidates = new Map();
   const profiles = await geminiProfiles(geminiRoot);
@@ -636,7 +781,11 @@ async function listAgy(cwd, geminiRoot, runCommand = defaultRunCommand) {
     }
   }
   const cliRows = candidates.size
-    ? parseAgyList((await runCommand("agy", ["conversations", "list", "--sort", "age", "--limit", "0"], { cwd, timeout: 2500 }))?.stdout)
+    ? parseAgyList((await runCommand(command, ["conversations", "list", "--sort", "age", "--limit", "0"], {
+      cwd,
+      timeout: 2500,
+      ...(env === process.env ? {} : { env }),
+    }))?.stdout)
     : new Map();
   for (const { profileRoot, id, title: knownTitle, firstMessage: knownFirstMessage, updatedAt: knownUpdatedAt } of candidates.values()) {
     const sessionRef = path.join(profileRoot, "conversations", `${id}.db`);
@@ -651,7 +800,7 @@ async function listAgy(cwd, geminiRoot, runCommand = defaultRunCommand) {
     const cli = cliRows.get(id);
     sessions.push({
       id,
-      provider: "agy",
+      provider,
       cwd,
       title: data?.title ?? cli?.title ?? knownTitle ?? null,
       firstMessage: trimText(data?.firstMessage || knownFirstMessage || cli?.title || "", MAX_FIRST_MESSAGE),
@@ -661,6 +810,89 @@ async function listAgy(cwd, geminiRoot, runCommand = defaultRunCommand) {
     });
   }
   return sessions;
+}
+
+async function findPiSessions(sessionsRoot) {
+  let directories;
+  try { directories = await fs.readdir(sessionsRoot, { withFileTypes: true }); } catch { return []; }
+  const files = [];
+  for (const directory of directories) {
+    if (!directory.isDirectory() || !directory.name.startsWith("--") || !directory.name.endsWith("--")) continue;
+    let entries;
+    try { entries = await fs.readdir(path.join(sessionsRoot, directory.name), { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      if (entry.isFile() && entry.name.endsWith(".jsonl")) files.push(path.join(sessionsRoot, directory.name, entry.name));
+    }
+  }
+  return files;
+}
+
+async function listPi(cwd, sessionsRoot, provider = "pi") {
+  const sessions = [];
+  for (const sessionRef of await findPiSessions(sessionsRoot)) {
+    const metadata = await readPiSessionMeta(sessionRef);
+    if (!metadata.cwd || !await sameCwd(metadata.cwd, cwd)) continue;
+    const data = await readPi(sessionRef, 0);
+    if (!data.cwd || !await sameCwd(data.cwd, cwd)) continue;
+    const id = data.id ?? metadata.id ?? path.basename(sessionRef, ".jsonl");
+    sessions.push({
+      id,
+      provider,
+      cwd,
+      title: data.title ?? (trimText(data.firstMessage, MAX_FIRST_MESSAGE) || null),
+      firstMessage: trimText(data.firstMessage, MAX_FIRST_MESSAGE),
+      updatedAt: await statUpdatedAt(sessionRef),
+      messageCount: data.messageCount,
+      sessionRef,
+    });
+  }
+  return sessions;
+}
+
+async function myflickerLockCwd(sessionRef) {
+  const stem = path.basename(sessionRef, ".jsonl");
+  for (const lockPath of [path.join(path.dirname(sessionRef), `${stem}.lock`), `${sessionRef}.lock`]) {
+    try {
+      const lock = object(json(await fs.readFile(lockPath, "utf8")));
+      if (typeof lock?.cwd === "string" && lock.cwd.trim()) return lock.cwd;
+    } catch {}
+  }
+  return null;
+}
+
+async function listMyFlicker(cwd, requestedCwd, provider, { projectsRoots, paths }) {
+  const projectDirs = new Set();
+  for (const projectsRoot of projectsRoots) {
+    for (const value of [cwd, requestedCwd]) {
+      if (typeof value === "string" && value) projectDirs.add(path.join(projectsRoot, paths.myflickerProjectSlug(value)));
+    }
+  }
+  const sessions = new Map();
+  for (const projectDir of projectDirs) {
+    let entries;
+    try { entries = await fs.readdir(projectDir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+      const sessionRef = path.join(projectDir, entry.name);
+      const [data, lockCwd] = await Promise.all([readMyFlicker(sessionRef, 0), myflickerLockCwd(sessionRef)]);
+      if (data.cwd && !await sameCwd(data.cwd, cwd)) continue;
+      if (lockCwd && !await sameCwd(lockCwd, cwd)) continue;
+      const id = entry.name.slice(0, -".jsonl".length);
+      if (sessions.has(id)) continue;
+      const firstMessage = trimText(data.firstMessage, MAX_FIRST_MESSAGE);
+      sessions.set(id, {
+        id,
+        provider,
+        cwd,
+        title: data.title ?? (firstMessage || null),
+        firstMessage,
+        updatedAt: Math.max(await statUpdatedAt(sessionRef), data.updatedAt ?? 0),
+        messageCount: data.messageCount,
+        sessionRef,
+      });
+    }
+  }
+  return [...sessions.values()];
 }
 
 function isEmptySession(session) {
@@ -674,21 +906,34 @@ function sessionMatchesQuery(session, query) {
     .some((value) => String(value ?? "").toLocaleLowerCase().includes(needle));
 }
 
-export async function listSessions({ cwd, provider = "all", limit = 50, query = "", home = os.homedir(), env = process.env, runCommand = defaultRunCommand } = {}) {
+export async function listSessions({ cwd, provider = "all", limit = 50, query = "", home = os.homedir(), env = process.env, runCommand = defaultRunCommand, appHome = defaultAppHome(), registryContext = null } = {}) {
   if (typeof cwd !== "string" || !cwd.trim()) throw new Error("list requires --cwd DIR");
   const normalizedCwd = await normalizeCwd(cwd);
   const kind = normalizeProvider(provider);
-  if (kind !== "all" && !PROVIDERS.has(kind)) throw new Error(`unsupported provider: ${provider}`);
   const max = Number(limit);
   if (!Number.isSafeInteger(max) || max < 1) throw new Error("--limit must be a positive integer");
-  const claudeRoot = path.resolve(env.CLAUDE_CONFIG_DIR || path.join(home, ".claude"));
-  const codexRoot = path.resolve(env.CODEX_HOME || path.join(home, ".codex"));
-  const geminiRoot = path.resolve(env.GEMINI_HOME || path.join(home, ".gemini"));
-  const providers = kind === "all" ? [...PROVIDERS] : [kind];
-  const results = await Promise.all(providers.map((item) => {
-    if (item === "claude") return listClaude(normalizedCwd, claudeRoot);
-    if (item === "codex") return listCodex(normalizedCwd, codexRoot);
-    return listAgy(normalizedCwd, geminiRoot, runCommand);
+  const context = registryContext ?? await providerContext(appHome);
+  const records = historyProviders(context.providers);
+  const selected = kind === "all" ? records : records.filter((record) => record.id === kind);
+  if (!selected.length) throw new Error(`unsupported provider: ${provider}`);
+  const results = await Promise.all(selected.map(async (record) => {
+    const roots = historyRoots(record, { home, env, paths: context.paths });
+    const root = roots[0];
+    const driver = record.history.driver;
+    if (driver === "claude-jsonl") return listClaude(normalizedCwd, root, record.id);
+    if (driver === "codex-jsonl") return listCodex(normalizedCwd, root, record.id);
+    if (driver === "agy-jsonl") {
+      const command = typeof record.commandEnv === "string" && env[record.commandEnv] ? env[record.commandEnv] : record.command;
+      return listAgy(normalizedCwd, root, { runCommand, provider: record.id, command, env });
+    }
+    if (driver === "pi-jsonl") return listPi(normalizedCwd, root, record.id);
+    if (driver === "myflicker-jsonl") {
+      return listMyFlicker(normalizedCwd, cwd, record.id, {
+        projectsRoots: roots,
+        paths: context.paths,
+      });
+    }
+    return [];
   }));
   return results.flat()
     .filter((session) => !isEmptySession(session))
@@ -697,10 +942,19 @@ export async function listSessions({ cwd, provider = "all", limit = 50, query = 
     .slice(0, max);
 }
 
-async function agyPreviewPath(ref, home, env) {
+export function historyProviderChoices(providers) {
+  return historyProviders(providers).map((provider) => ({
+    id: provider.id,
+    label: provider.label || provider.id,
+    icon: typeof provider.icon === "string" && provider.icon.trim() ? provider.icon : null,
+    tint: provider.tint !== false,
+  }));
+}
+
+async function agyPreviewPath(ref, home, env, configuredRoot = null) {
   const id = path.basename(String(ref)).replace(/\.db$/i, "");
   if (!/^[A-Za-z0-9_-]{16,128}$/.test(id)) return null;
-  const geminiRoot = path.resolve(env.GEMINI_HOME || path.join(home, ".gemini"));
+  const geminiRoot = configuredRoot ?? path.resolve(env.GEMINI_HOME || path.join(home, ".gemini"));
   const profiles = await geminiProfiles(geminiRoot);
   for (const profileRoot of profiles) {
     const [fullTranscript, transcript] = agyTranscriptPath(profileRoot, id);
@@ -754,26 +1008,31 @@ async function readAgyDatabase(file, retain, historyDisplay = null) {
   return collector;
 }
 
-export async function previewSession({ provider, ref, turns = 8, home = os.homedir(), env = process.env } = {}) {
+export async function previewSession({ provider, ref, turns = 8, home = os.homedir(), env = process.env, appHome = defaultAppHome(), registryContext = null } = {}) {
   const kind = normalizeProvider(provider);
-  if (!PROVIDERS.has(kind)) throw new Error(`preview requires --provider ${[...PROVIDERS].join("|")}`);
   if (typeof ref !== "string" || !ref) throw new Error("preview requires --ref REF");
   const count = Number(turns);
   if (!Number.isSafeInteger(count) || count < 0) throw new Error("--turns must be a non-negative integer");
+  const context = registryContext ?? await providerContext(appHome);
+  const record = historyProviders(context.providers).find((item) => item.id === kind);
+  if (!record) throw new Error(`preview requires a provider with a supported history driver: ${kind}`);
+  const driver = record.history.driver;
   let transcript = ref;
   let agySource = null;
-  if (kind === "agy") {
-    agySource = await agyPreviewPath(ref, home, env);
+  if (driver === "agy-jsonl") {
+    agySource = await agyPreviewPath(ref, home, env, historyRoot(record, { home, env }));
     transcript = agySource?.transcript ?? null;
   }
   let visible = [];
   if (transcript) {
     let data = null;
-    if (kind === "claude") data = await readClaude(transcript, count);
-    else if (kind === "codex") data = await readCodex(transcript, count);
-    else data = await readAgy(transcript, count);
+    if (driver === "claude-jsonl") data = await readClaude(transcript, count);
+    else if (driver === "codex-jsonl") data = await readCodex(transcript, count);
+    else if (driver === "agy-jsonl") data = await readAgy(transcript, count);
+    else if (driver === "pi-jsonl") data = await readPi(transcript, count);
+    else if (driver === "myflicker-jsonl") data = await readMyFlicker(transcript, count);
     visible = data.turns.map((turn) => ({ role: turn.role, text: trimText(turn.text, MAX_PREVIEW_TEXT) }));
-  } else if (kind === "agy" && agySource?.database) {
+  } else if (driver === "agy-jsonl" && agySource?.database) {
     const historyDisplay = await readAgyHistoryDisplay(agySource.profileRoot, agySource.id);
     const data = await readAgyDatabase(agySource.database, count, historyDisplay);
     visible = data.turns.map((turn) => ({ role: turn.role, text: trimText(turn.text, MAX_PREVIEW_TEXT) }));
@@ -790,6 +1049,10 @@ function parseFlags(args) {
   for (let index = 0; index < args.length; index++) {
     const flag = args[index];
     if (!flag.startsWith("--")) throw new Error(`unexpected argument: ${flag}`);
+    if (flag === "--include-providers") {
+      flags.set("include-providers", true);
+      continue;
+    }
     const value = args[index + 1];
     if (value == null || value.startsWith("--")) throw new Error(`${flag} requires a value`);
     flags.set(flag.slice(2), value);
@@ -800,21 +1063,29 @@ function parseFlags(args) {
 
 async function main(argv) {
   const [command, ...rest] = argv;
-  if (command !== "list" && command !== "preview") throw new Error("usage: history-cli.mjs list --cwd DIR [--provider all|claude|codex|agy] [--limit 50] [--query WORD] | preview --provider P --ref REF [--turns 8]");
+  if (command !== "list" && command !== "preview") throw new Error("usage: history-cli.mjs list --cwd DIR [--provider all|claude|codex|agy|pi|myflicker] [--limit 50] [--query WORD] [--include-providers] | preview --provider P --ref REF [--turns 8]");
   const flags = parseFlags(rest);
   let result;
+  const appHome = flags.get("app-home") ?? defaultAppHome();
   if (command === "list") {
-    result = await listSessions({
+    const registryContext = await providerContext(appHome);
+    const sessions = await listSessions({
       cwd: flags.get("cwd"),
       provider: flags.get("provider") ?? "all",
       limit: flags.get("limit") ?? 50,
       query: flags.get("query") ?? "",
+      appHome,
+      registryContext,
     });
+    result = flags.has("include-providers")
+      ? { sessions, providers: historyProviderChoices(registryContext.providers) }
+      : sessions;
   } else {
     result = await previewSession({
       provider: flags.get("provider"),
       ref: flags.get("ref"),
       turns: flags.get("turns") ?? 8,
+      appHome,
     });
   }
   process.stdout.write(`${JSON.stringify(result)}\n`);

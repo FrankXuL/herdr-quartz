@@ -2,7 +2,7 @@
 
 import { div, image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { appHome, settings } from "herdr";
+import { appHome, exec, readTextFile, settings, setShared, shared } from "herdr";
 import { randomBytes, randomUUID } from "crypto";
 
 export const MOD = "chat"; // the folder: mods/chat (also the pane title)
@@ -15,22 +15,70 @@ export const spinner = (size = 12, color) => {
   const s = svg(`mods/${MOD}/icons/spinner.svg`).size(size).flex_none().spin(900).loop("opacity", { from: 0.97, to: 1, period: 1000 });
   return color ? s.text_color(color) : s;
 };
-// An agent's mark: Herdr's program icons (copied into icons/providers/).
-// Pi's is one color (tinted like text); the others keep their colors.
-const FULL_COLOR = new Set(["claude", "codex", "agy"]);
-// The agents a chat can run (host/providers/index.ts has the same ids): name and icon.
-export const PROVIDER_NAMES = { pi: "Pi", claude: "Claude Code", codex: "Codex", agy: "Antigravity" }; // until the host says (state.providerName)
-export const PROVIDERS = Object.keys(PROVIDER_NAMES);
-const PROVIDER_ALIASES = { "claude-code": "claude", antigravity: "agy" };
+// Chat may open before the launcher has run. Load the same Registry directly so
+// labels and icon aliases are available from the first host state.
+const PROVIDER_REGISTRY_CACHE = "quartz.providers.registry";
+const providerRecords = () => {
+  const records = shared(PROVIDER_REGISTRY_CACHE);
+  if (Array.isArray(records)) return records;
+  void ensureProviderRegistry();
+  return [];
+};
+let providerRegistryLoading = null;
+function ensureProviderRegistry() {
+  const cached = shared(PROVIDER_REGISTRY_CACHE);
+  if (Array.isArray(cached)) return Promise.resolve(cached);
+  if (providerRegistryLoading) return providerRegistryLoading;
+  providerRegistryLoading = (async () => {
+    const home = appHome();
+    let cfg = {};
+    try { cfg = JSON.parse((await readTextFile(`${home}/mods/chat/config.json`)) ?? "{}"); } catch {}
+    const script = `${home}/data/quartz/providers/registry.mjs`;
+    const result = await exec(cfg.node || "node", [script, "providers", "--app-home", home]);
+    if (result?.code !== 0) return [];
+    const records = JSON.parse(result.stdout);
+    if (!Array.isArray(records)) return [];
+    setShared(PROVIDER_REGISTRY_CACHE, records);
+    return records;
+  })().catch(() => []);
+  return providerRegistryLoading;
+}
+export function providerRegistryReady() {
+  return ensureProviderRegistry();
+}
+export const PROVIDER_NAMES = new Proxy(Object.create(null), {
+  get(_target, id) {
+    if (typeof id !== "string") return undefined;
+    return providerRecords().find((provider) => provider.id === id)?.label;
+  },
+});
+export const PROVIDERS = new Proxy([], {
+  get(_target, property) {
+    const ids = providerRecords().map((provider) => provider.id);
+    const value = ids[property];
+    return typeof value === "function" ? value.bind(ids) : value;
+  },
+});
 export function providerFromAgentKey(key) {
-  return PROVIDERS.includes(key) ? key : PROVIDER_ALIASES[key] ?? null;
+  if (typeof key !== "string" || !key) return null;
+  const records = providerRecords();
+  const byId = records.find((provider) => provider.id === key);
+  if (byId) return byId.id;
+  const byApp = records.find((provider) => provider.herdrApp === key);
+  if (byApp) return byApp.id;
+  const name = baseName(key);
+  if (!name) return null;
+  return records.find((provider) => [provider.command, provider.resolvedCommand]
+    .some((command) => typeof command === "string" && command && baseName(command) === name))?.id ?? null;
 }
 // A chat opened with no agent named (a layout block `{mod: "chat"}`) and no registry entry.
 export const DEFAULT_PROVIDER = "pi";
 export function providerIcon(provider, size = 14) {
-  if (!PROVIDERS.includes(provider)) return icon("terminal", size).flex_none();
-  const path = `mods/${MOD}/icons/providers/${provider}.svg`;
-  return (FULL_COLOR.has(provider) ? image(path) : svg(path)).size(size).flex_none();
+  const record = providerRecords().find((entry) => entry.id === provider);
+  const asset = record?.icon;
+  if (typeof asset !== "string" || !asset) return icon("terminal", size).flex_none();
+  const path = `mods/${MOD}/icons/providers/${asset}.svg`;
+  return (record.tint === false ? image(path) : svg(path)).size(size).flex_none();
 }
 
 // The app's UI zoom: window pt per layout px. Elements take layout px (w(), h(),

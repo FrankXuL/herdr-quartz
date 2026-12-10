@@ -51,7 +51,7 @@ async function runtimeNode(home) {
 async function stateCli(operation, args = []) {
   const home = String(appHome()).replace(/\/+$/, "");
   const script = `${home}/mods/wb-session-restore/state-cli.mjs`;
-  return exec(await runtimeNode(home), [script, operation, home, ...args]);
+  return exec(await runtimeNode(home), [script, operation, ...(operation === "command" ? args : [home, ...args])]);
 }
 
 function actionButton(id, label, t, onClick, primary = false) {
@@ -81,6 +81,7 @@ export default class SessionRestore extends View {
     const launchHelper = `${home}/mods/wb-session-restore/launch-cwd.mjs`;
     const inventoryApi = { appHome, spaces, panes, terminals, machines, readTextFile, hc, exec, node: launchNode, sleep: (ms) => cx.sleep(ms) };
     this.driver = createSessionRestoreDriver({
+      appHome: home,
       captureInventory: (savedSnapshot, options) => captureInventory(inventoryApi, { savedSnapshot, ...options }),
       stateCli,
       run,

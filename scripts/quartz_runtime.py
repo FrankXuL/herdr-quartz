@@ -1,4 +1,4 @@
-"""Provision Quartz's built-in Chat runtime/mods and optional Nvim runtime.
+"""Provision Quartz's built-in Chat runtime/providers and optional Nvim runtime.
 
 Chat is vendored directly inside this repository (`runtime/herdr-chat/` and
 `mods/{chat,new-chat,chat-menu}/`) so it installs offline without external
@@ -342,6 +342,76 @@ def _chat_runtime(source: Path, data_home: Path) -> Path:
         raise
 
 
+def _install_provider_registry(source: Path, app_home: Path, node: str) -> tuple[Path, list[dict[str, object]]]:
+    """Refresh Quartz's shared provider definitions without touching user providers.json."""
+    destination = app_home / "data" / "quartz" / "providers"
+    destination.mkdir(parents=True, exist_ok=True)
+    files = ("builtin.json", "registry.mjs", "history-paths.mjs")
+    missing = [name for name in files if not (source / name).is_file()]
+    if missing:
+        raise RuntimeProvisionError(
+            f"provider registry bundle is missing {', '.join(missing)} at {source}"
+        )
+
+    staged = Path(tempfile.mkdtemp(prefix=".providers.new.", dir=destination.parent))
+    try:
+        for name in files:
+            shutil.copy2(source / name, staged / name)
+        for name in files:
+            os.replace(staged / name, destination / name)
+    except OSError as exc:
+        raise RuntimeProvisionError(f"could not install provider registry: {exc}") from exc
+    finally:
+        shutil.rmtree(staged, ignore_errors=True)
+
+    custom_file = app_home / "data" / "quartz" / "providers.json"
+    if custom_file.is_file():
+        try:
+            checked = subprocess.run(
+                [node, str(destination / "registry.mjs"), "providers", "--app-home", str(app_home)],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "HERDR_APP_HOME": str(app_home)},
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeProvisionError(f"could not validate provider registry: {exc}") from exc
+        if checked.returncode != 0:
+            detail = (checked.stderr or checked.stdout).strip()
+            raise RuntimeProvisionError(f"provider registry is invalid: {detail or 'unknown error'}")
+        try:
+            providers = json.loads(checked.stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeProvisionError(f"provider registry CLI returned invalid JSON: {exc}") from exc
+    else:
+        try:
+            builtins = json.loads((destination / "builtin.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeProvisionError(f"could not read built-in provider registry: {exc}") from exc
+        providers = []
+        for provider in builtins:
+            env_name = provider.get("commandEnv")
+            command = os.environ.get(env_name) if isinstance(env_name, str) else None
+            command = command or provider.get("command")
+            resolved = shutil.which(command) if isinstance(command, str) else None
+            providers.append({
+                **provider,
+                "installed": bool(resolved),
+                "resolvedCommand": str(Path(resolved).resolve()) if resolved else None,
+            })
+    if not isinstance(providers, list):
+        raise RuntimeProvisionError("provider registry CLI did not return a provider array")
+    if not any(
+        isinstance(provider, dict)
+        and provider.get("installed") is True
+        and isinstance(provider.get("resolvedCommand"), str)
+        and provider["resolvedCommand"]
+        for provider in providers
+    ):
+        raise RuntimeProvisionError("herdr-chat needs at least one installed provider command from the Quartz provider registry")
+    return destination, providers
+
+
 def _nvim_runtime(source: Path, data_home: Path) -> Path:
     base = data_home / "herdr-nvim" / "app"
     base.mkdir(parents=True, exist_ok=True)
@@ -385,7 +455,7 @@ def _find_command(env_name: str, command: str) -> str:
     return str(Path(path).expanduser().resolve())
 
 
-def _chat_requirements() -> tuple[str, str, dict[str, str]]:
+def _chat_requirements() -> tuple[str, str]:
     node = _find_command("QUARTZ_NODE_BIN", "node")
     hc = _find_command("QUARTZ_HC_BIN", "hc")
     try:
@@ -395,10 +465,7 @@ def _chat_requirements() -> tuple[str, str, dict[str, str]]:
         raise RuntimeProvisionError(f"could not check Node.js version: {exc}") from exc
     if major < 20:
         raise RuntimeProvisionError(f"Node.js 20 or newer is required for herdr-chat {CHAT_VERSION} (found {version})")
-    agents = {name: path for name in ("pi", "claude", "codex", "agy") if (path := shutil.which(name))}
-    if not agents:
-        raise RuntimeProvisionError("herdr-chat needs at least one supported agent CLI on PATH (pi, claude, codex, or agy)")
-    return node, hc, {name: str(Path(path).resolve()) for name, path in agents.items()}
+    return node, hc
 
 
 def _app_command() -> str:
@@ -521,7 +588,13 @@ def _prepare_chat_mods(
     mods_root = app_home / "mods"
     menu_base = _chat_menu_base(app_home, _cache_root())
     try:
-        build_result = subprocess.run([node, str(runtime / "host" / "main.js"), "build"], capture_output=True, text=True, timeout=30)
+        build_result = subprocess.run(
+            [node, str(runtime / "host" / "main.js"), "build"],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "HERDR_APP_HOME": str(app_home)},
+            timeout=30,
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeProvisionError(f"herdr-chat host could not report its build: {exc}") from exc
     if build_result.returncode != 0:
@@ -642,9 +715,18 @@ def _install_chat(
     data_home: Path,
 ) -> list[ModInstall]:
     source = repo_root / "runtime" / "herdr-chat"
-    node, hc, agents = _chat_requirements()
+    node, hc = _chat_requirements()
+    _, providers = _install_provider_registry(repo_root / "runtime" / "providers", app_home, node)
+    agents = {
+        provider["id"]: provider["resolvedCommand"]
+        for provider in providers
+        if provider.get("installed") is True
+        and isinstance(provider.get("id"), str)
+        and isinstance(provider.get("resolvedCommand"), str)
+    }
     runtime = _chat_runtime(source, data_home)
-    return _prepare_chat_mods(repo_root, app_home, stage_parent, runtime, node, hc, agents, app)
+    plan = _prepare_chat_mods(repo_root, app_home, stage_parent, runtime, node, hc, agents, app)
+    return plan
 
 
 def _install_nvim(

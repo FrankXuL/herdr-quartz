@@ -1,11 +1,9 @@
 // new-chat: the "New chat with…" launcher, and the commands that open chats.
 //
-// As an overlay (`mod.open:new-chat`, the "open" key: cmd-i): the agents that are
-// installed (Pi, Claude Code, Codex, Antigravity: knownAgents; until it answers, its last
-// answer, else every one), then Terminal. A new tab with the chat (mod chat, props {chat,
+// As an overlay (`mod.open:new-chat`, the "open" key: cmd-i): the installed providers from
+// Quartz's shared Registry, then Terminal. A new tab with the chat (mod chat, props {chat,
 // cwd, provider}), or a shell, for the focused terminal's folder (else the space's). Keys:
-// p / c / x / a / t pick (the launcher has no text field, so letters are always picks),
-// 1–5 the rows as numbered on screen, ↑↓ move, Enter opens the selected one (the last
+// provider shortcut letters, the numbered rows, ↑↓ move, Enter opens the selected one (the last
 // choice, kept in <appHome>/data/herdr-chat/launcher.json), Esc closes. The dialog
 // fits its rows. Its commands: `new-chat.pick:<id>` (a row on screen), `new-chat.enter`.
 //
@@ -13,8 +11,8 @@
 // install/layout.ts): always on screen at no size, so it takes the commands a
 // key or another mod runs while no launcher is open:
 // - `new-chat.open`: the launcher (as mod.open:new-chat; again: closes it);
-// - `new-chat.pi`, `new-chat.claude`, `new-chat.codex`, `new-chat.agy`: that agent's chat, in a new tab
-//   (not in another machine's space or terminal: it says so); `new-chat.terminal`: a shell tab;
+// - `new-chat.<provider id>`: that provider's chat, in a new tab (not in another machine's space
+//   or terminal: it says so); `new-chat.terminal`: a shell tab;
 // - `new-chat.continue:<terminal>`: chat-menu's Continue as chat (an agent's
 //   TUI handed over to a chat on its session, see continueAsChat);
 //   `new-chat.continue`: the same on the focused terminal (the "continue" key);
@@ -32,6 +30,7 @@ import { randomBytes, randomUUID } from "crypto";
 import os from "os";
 import { UpdateQuestion, checkHosts, checkRelease, checkRunning } from "./update.js";
 import { captureSplitOrigin, splitNewChat } from "./split-chat.js";
+import { providerChoices, readProviderRegistry } from "./providers.js";
 
 // `n` random hex digits (chat's util.js has the same: mods can't import each other). Buffer.toString("hex") comes back empty in the app's runtime on Windows (Herdr 0.1.18):
 // randomUUID there, else Math.random (ids, not secrets).
@@ -47,17 +46,11 @@ function hexId(n) {
   return s.slice(0, n);
 }
 
-// Terminal last: 1/2/3 stay Pi/Claude Code/Codex while all three are installed.
-const CHOICES = [
-  { id: "pi", label: "Pi", icon: "pi", tint: true, letter: "p" },
-  { id: "claude", label: "Claude Code", icon: "claude", letter: "c" },
-  { id: "codex", label: "Codex", icon: "codex", letter: "x" },
-  { id: "agy", label: "Antigravity", icon: "agy", letter: "a" },
-  { id: "terminal", label: "Terminal", icon: "terminal", tint: true, letter: "t", isTerminal: true },
-];
+const TERMINAL = { id: "terminal", label: "Terminal", icon: "terminal", tint: true, letter: "t", isTerminal: true };
+const FALLBACK_CHOICES = [TERMINAL];
 const PREFS = () => `${appHome()}/data/herdr-chat/launcher.json`;
-// knownAgents' last answer (agent id → installed), so a launcher opens with the right rows.
-const INSTALLED_CACHE = "new-chat.installed";
+const PROVIDERS_CACHE = "new-chat.providers";
+const PROVIDER_REGISTRY_CACHE = "quartz.providers.registry";
 
 const openChoice = (c) => (c.isTerminal ? openTerminal() : openChat(c.id));
 const failTitle = (c) => (c?.isTerminal ? "New terminal" : "New chat");
@@ -105,14 +98,11 @@ function toast(n) {
 
 const term = (addr) => terminals().find((t) => t.address === addr);
 const word = (s) => (typeof s === "string" ? s : s?.state ?? null);
-const NAMES = Object.fromEntries(CHOICES.map((c) => [c.id, c.label]));
+const providerLabel = (id) => shared(PROVIDER_REGISTRY_CACHE)?.find((provider) => provider.id === id)?.label ?? id;
 
 // Herdr's names for the agents a TUI can continue as a chat (its status reports Claude Code as claude-code) → ours.
 // Kept the same as chat-menu's copy. Antigravity isn't one: its chat can't take over a running TUI.
 const HERDR_AGENTS = { pi: "pi", claude: "claude", "claude-code": "claude", codex: "codex" };
-// knownAgents() keys → our ids, for the launcher's installed check (every agent of CHOICES).
-const KNOWN_AGENTS = { ...HERDR_AGENTS, agy: "agy", antigravity: "agy" };
-
 /** The agent a terminal runs, as Herdr reports it (an id of CHOICES), else null. */
 export function agentOf(t) {
   for (const a of [t?.program?.key, t?.app, t?.status?.app, t?.report?.app, t?.agent]) if (HERDR_AGENTS[a]) return HERDR_AGENTS[a];
@@ -153,6 +143,18 @@ async function chatConfig() {
   try { cfg = JSON.parse((await readTextFile(`${appHome()}/mods/chat/config.json`)) ?? "{}"); } catch {}
   if (!cfg.host) throw new Error("mods/chat/config.json names no host (install again)");
   return cfg;
+}
+
+/** Shared Registry data with Herdr's known-agent report as an additional installed signal. */
+async function launcherChoices() {
+  let cfg = {};
+  try { cfg = JSON.parse((await readTextFile(`${appHome()}/mods/chat/config.json`)) ?? "{}"); } catch {}
+  const [records, known] = await Promise.all([
+    readProviderRegistry({ exec, appHome: appHome(), node: cfg.node || "node" }),
+    knownAgents().catch(() => []),
+  ]);
+  setShared(PROVIDER_REGISTRY_CACHE, records);
+  return [...providerChoices(records, known), TERMINAL];
 }
 
 /**
@@ -260,7 +262,7 @@ export async function continueInPlace(t, agent, cfg, cwd, found, cx) {
   if (k.code !== 0) throw new Error(`${WIN ? "taskkill" : "kill -TERM"} ${pid}: ${(k.stderr || k.stdout).trim()}`);
   for (let i = 0; i < 100 && (await alive(pid)); i++) await cx.sleep(100);
   if (await alive(pid)) {
-    toast({ title: "Continue as chat", body: `${NAMES[agent]} (pid ${pid}) didn't quit in 10 s: the chat waits for it (resume there once it's gone).`, level: "warning" });
+    toast({ title: "Continue as chat", body: `${providerLabel(agent)} (pid ${pid}) didn't quit in 10 s: the chat waits for it (resume there once it's gone).`, level: "warning" });
     return mine.pane;
   }
   // A shell left with its prompt: nothing else runs in it, so it goes. A program
@@ -303,6 +305,14 @@ async function stillRuns(address, cfg, group, cx) {
 // The floating block: commands only, nothing drawn.
 class Commands {
   constructor(cx) {
+    const cached = shared(PROVIDERS_CACHE);
+    this.choices = Array.isArray(cached) ? cached : FALLBACK_CHOICES;
+    cx.spawn(async () => {
+      try {
+        this.choices = await launcherChoices();
+        setShared(PROVIDERS_CACHE, this.choices);
+      } catch {}
+    });
     // After an install (which reloads this mod) or at start: an update that ran, chats on older
     // code (asked first), else a newer release.
     const updates = async (now = false) => {
@@ -321,7 +331,7 @@ class Commands {
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
-        const choice = CHOICES.find((x) => x.id === c);
+        const choice = this.choices.find((x) => x.id === c && (x.isTerminal || x.installed !== false));
         try {
           if (c === "open") run("mod.open", { name: "new-chat" });
           else if (choice) await openChoice(choice);
@@ -357,8 +367,8 @@ export default class NewChat extends View {
     this.picked = null; // the row the person moved to with ↑↓ (an id), else null
     this.last = null; // the last choice (launcher.json)
     this.done = false;
-    const cached = shared(INSTALLED_CACHE);
-    this.installed = cached && typeof cached === "object" && !Array.isArray(cached) ? cached : null; // agent id → installed (knownAgents), null until known
+    const cached = shared(PROVIDERS_CACHE);
+    this.choices = Array.isArray(cached) ? cached : FALLBACK_CHOICES;
     this.handle = cx.focus_handle();
     cx.spawn(async (cx) => {
       try {
@@ -369,10 +379,8 @@ export default class NewChat extends View {
     });
     cx.spawn(async (cx) => {
       try {
-        const known = await knownAgents();
-        this.installed = Object.fromEntries(CHOICES.filter((c) => !c.isTerminal)
-          .map((c) => [c.id, known.find((a) => KNOWN_AGENTS[a.key] === c.id)?.installed !== false]));
-        setShared(INSTALLED_CACHE, this.installed);
+        this.choices = await launcherChoices();
+        setShared(PROVIDERS_CACHE, this.choices);
       } catch {}
       cx.notify();
     });
@@ -388,13 +396,13 @@ export default class NewChat extends View {
     });
   }
 
-  // The rows: every agent knownAgents doesn't report missing (unknown yet: every one), and Terminal.
+  // Keep the Registry's order, with Terminal always last.
   visible() {
-    return CHOICES.filter((c) => c.isTerminal || this.installed?.[c.id] !== false);
+    return this.choices.filter((c) => c.isTerminal || c.installed !== false);
   }
 
   // The highlighted row of `list`: the one moved to, else the last choice, else the first. By id, so it
-  // stays on its choice when rows appear or go (knownAgents answering).
+  // stays on its choice when rows appear or go (the Registry answering).
   selected(list) {
     for (const id of [this.picked, this.last]) {
       const i = list.findIndex((c) => c.id === id);
@@ -443,7 +451,7 @@ export default class NewChat extends View {
   key(e, cx) {
     const k = e.keystroke;
     const list = this.visible();
-    const letter = list.findIndex((c) => c.letter === k);
+    const letter = list.findIndex((c) => c.letter && c.letter === k);
     if (letter >= 0) this.open(letter, cx);
     else if (/^[1-9]$/.test(k)) {
       const idx = Number(k) - 1;
@@ -461,14 +469,14 @@ export default class NewChat extends View {
     if (this.update) return this.update.render(this.handle);
     const t = theme();
     const mark = (c) => {
-      const path = c.isTerminal ? `mods/chat/icons/${c.icon}.svg` : `mods/chat/icons/providers/${c.icon}.svg`;
+      const path = c.isTerminal || !c.icon ? "mods/chat/icons/terminal.svg" : `mods/chat/icons/providers/${c.icon}.svg`;
       return (c.tint ? svg(path).text_color(t.foreground) : image(path)).size(18).flex_none();
     };
     const badge = (text) => div().px(5).rounded(4).border_1().border_color(t.border).bg(t.raised).text_size(11).text_color(t.dim).child(text);
     const list = this.visible();
     const sel = this.selected(list);
     const nums = list.map((_c, i) => String(i + 1)).join("/");
-    const letters = list.map((c) => c.letter.toUpperCase()).join(" ");
+    const letters = list.filter((c) => c.letter).map((c) => c.letter.toUpperCase()).join(" ");
     return v_flex().id("launcher").w_full().min_h(0).p(8).gap(2).bg(t.popover).text_color(t.foreground)
       .track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
       .child(div().px(8).pt(4).pb(6).text_size(11.5).text_color(t.dim).child("New chat"))
@@ -478,7 +486,7 @@ export default class NewChat extends View {
           .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.open(i, cx))
           .child(mark(c))
           .child(div().flex_1().min_w(0).text_size(13).text_color(t.foreground).child(c.label))
-          .child(h_flex().gap(4).items_center().child(badge(String(i + 1))).child(badge(c.letter.toUpperCase()))))
+          .child(h_flex().gap(4).items_center().child(badge(String(i + 1))).when(Boolean(c.letter), (row) => row.child(badge(c.letter.toUpperCase())))))
         .when(!c.isTerminal, (row) => row.child(h_flex().id(`split-${c.id}`).h(28).px(7).flex_none().items_center().justify_center().rounded(7).cursor_pointer()
           .text_size(11).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
           .tooltip("Split right").on_click((_e, cx) => this.split(i, cx))

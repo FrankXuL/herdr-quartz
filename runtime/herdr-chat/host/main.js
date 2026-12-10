@@ -2,6 +2,7 @@
 import { createRequire as __herdrChatRequire } from 'node:module'; const require = __herdrChatRequire(import.meta.url);
 import { answerAgyElicitation, handleAgyElicitationRequest } from "./agy-elicitation.js";
 import { normalizeAgyCommands } from "./agy-skills.js";
+import { appHomeFromArgs, loadProviderFactories } from "./providers-loader.js";
 var __create = Object.create;
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -169531,12 +169532,15 @@ function agyTuiSession(_q) {
 }
 
 // host/providers/index.ts
-var PROVIDERS = {
-  pi: { command: "pi", label: "Pi", create: (o) => new PiAdapter(o), tuiSession: piTuiSession },
-  claude: { command: "claude", label: "Claude Code", create: (o) => new ClaudeAdapter(o), tuiSession: claudeTuiSession },
-  codex: { command: "codex", label: "Codex", create: (o) => new CodexAdapter(o), tuiSession: codexTuiSession },
-  agy: { command: "agy", label: "Antigravity", herdrApp: "antigravity", create: (o) => new AgyAdapter(o), tuiSession: agyTuiSession }
-};
+var PROVIDERS = await loadProviderFactories({
+  appHome: appHomeFromArgs(),
+  nativeHooks: {
+    pi: { create: (o) => new PiAdapter(o), tuiSession: piTuiSession },
+    claude: { create: (o) => new ClaudeAdapter(o), tuiSession: claudeTuiSession },
+    codex: { create: (o) => new CodexAdapter(o), tuiSession: codexTuiSession },
+    agy: { create: (o) => new AgyAdapter(o), tuiSession: agyTuiSession }
+  }
+});
 function tuiSession(provider, q) {
   return factory(provider).tuiSession(q);
 }

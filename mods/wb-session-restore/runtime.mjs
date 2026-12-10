@@ -295,7 +295,24 @@ export function createSessionRestoreDriver(api = {}) {
   async function planFor(saved = state) {
     const current = await capture(saved);
     if (!current?.ready) return { ready: false, reason: current?.reason ?? "workspace-not-ready" };
-    const plan = detectRecoveryPlan(saved, current.currentSpaces ?? [], current.liveTerminals);
+    const plan = detectRecoveryPlan(saved, current.currentSpaces ?? [], current.liveTerminals, current.providerRegistry ?? null);
+    if (plan.eligible && typeof api.stateCli === "function" && Array.isArray(current.providerRegistry)) {
+      for (const action of plan.actions) {
+        const pane = action.pane;
+        const provider = current.providerRegistry.find((record) => record?.id === (pane?.agent ?? pane?.provider));
+        if (pane?.kind !== "agent" || !pane.sessionFile || provider?.history?.driver !== "myflicker-jsonl") continue;
+        const split = action.command?.kind === "pane.split";
+        const resolved = await cli("command", [JSON.stringify(pane), JSON.stringify({
+          ...(typeof api.appHome === "string" ? { appHome: api.appHome } : {}),
+          providerRegistry: current.providerRegistry,
+          spaceId: action.spaceId,
+          name: action.tabName || action.spaceName || pane.kind,
+          ...(split ? { targetPaneId: action.command.args.pane } : {}),
+          splitDirection: action.splitDirection || "right",
+        })]);
+        if (resolved?.kind && resolved?.args) action.command = resolved;
+      }
+    }
     return { ready: true, inventory: current, plan };
   }
 
@@ -630,7 +647,7 @@ export function createSessionRestoreDriver(api = {}) {
           const t = terminals.find((item) => item.address === pane.terminal);
           const argv = action.command?.args?.argv;
           if (!Array.isArray(argv) || !argv.length) return t?.state === "live" || Boolean(t);
-          if (providerForTerminal(t) === action.pane.agent) return true;
+          if (providerForTerminal(t, inventory?.providerRegistry ?? null) === action.pane.agent) return true;
           return commandAppearsInTerminal(argv, pane, t);
         }
         return Boolean(pane.terminal);
@@ -646,7 +663,7 @@ export function createSessionRestoreDriver(api = {}) {
   }
 
   function isIdleShell(terminal) {
-    if (!terminal || providerForTerminal(terminal)) return false;
+    if (!terminal || providerForTerminal(terminal, inventory?.providerRegistry ?? null)) return false;
     const foregroundArgv = terminal.foreground?.argv;
     const foregroundProgram = Array.isArray(foregroundArgv) ? foregroundArgv[0] : null;
     if (terminal.foreground?.pid && foregroundProgram && !shellName(foregroundProgram)) return false;

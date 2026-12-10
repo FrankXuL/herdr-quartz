@@ -1,7 +1,7 @@
 import { appHome, hc, knownAgents, readTextFile, terminals } from "herdr";
 import { openLink } from "./transport.js";
 import { Store } from "./store.js";
-import { DEFAULT_PROVIDER, MOD, PROVIDERS, message, providerFromAgentKey } from "./util.js";
+import { DEFAULT_PROVIDER, MOD, PROVIDERS, message, providerFromAgentKey, providerRegistryReady } from "./util.js";
 
 export const stateDir = () => `${appHome()}/data/herdr-chat`;
 export const registryPath = (chat) => `${stateDir()}/chats/${chat}.json`;
@@ -24,6 +24,8 @@ function deferred() {
 }
 
 async function installedProviders(cfg) {
+  const records = await providerRegistryReady();
+  const byId = new Map(records.map((provider) => [provider.id, provider]));
   const status = new Map();
   try {
     for (const agent of await knownAgents()) {
@@ -36,6 +38,8 @@ async function installedProviders(cfg) {
     const agent = cfg.agent(provider);
     if (installed === true) return true;
     if (installed === false) return false;
+    const record = byId.get(provider);
+    if (record?.installed === true || record?.resolvedCommand) return true;
     return Boolean(agent.command);
   });
 }

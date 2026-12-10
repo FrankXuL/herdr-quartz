@@ -1,0 +1,90 @@
+[
+  {
+    "id": "pi",
+    "label": "Pi",
+    "icon": "pi",
+    "tint": true,
+    "shortcutLetter": "p",
+    "command": "pi",
+    "commandEnv": "HERDR_CHAT_PI",
+    "transport": "pi-rpc",
+    "acpArgs": [],
+    "history": {
+      "driver": "pi-jsonl",
+      "rootDir": ".pi/agent/sessions",
+      "envRoot": "PI_CODING_AGENT_SESSION_DIR"
+    },
+    "tuiResumeArgs": ["--session", "{ref}"]
+  },
+  {
+    "id": "claude",
+    "label": "Claude Code",
+    "icon": "claude",
+    "tint": false,
+    "shortcutLetter": "c",
+    "command": "claude",
+    "commandEnv": "HERDR_CHAT_CLAUDE",
+    "transport": "claude",
+    "acpArgs": [],
+    "herdrApp": "claude-code",
+    "history": {
+      "driver": "claude-jsonl",
+      "rootDir": ".claude/projects",
+      "envRoot": "CLAUDE_CONFIG_DIR"
+    },
+    "tuiResumeArgs": ["--resume", "{id}"]
+  },
+  {
+    "id": "codex",
+    "label": "Codex",
+    "icon": "codex",
+    "tint": false,
+    "shortcutLetter": "x",
+    "command": "codex",
+    "commandEnv": "HERDR_CHAT_CODEX",
+    "transport": "codex",
+    "acpArgs": [],
+    "history": {
+      "driver": "codex-jsonl",
+      "rootDir": ".codex/sessions",
+      "envRoot": "CODEX_HOME"
+    },
+    "tuiResumeArgs": ["resume", "{id}"]
+  },
+  {
+    "id": "agy",
+    "label": "Antigravity",
+    "icon": "agy",
+    "tint": false,
+    "shortcutLetter": "a",
+    "command": "agy",
+    "commandEnv": "HERDR_CHAT_AGY",
+    "transport": "acp",
+    "acpArgs": ["acp"],
+    "herdrApp": "antigravity",
+    "history": {
+      "driver": "agy-jsonl",
+      "rootDir": ".gemini",
+      "envRoot": "GEMINI_HOME"
+    },
+    "tuiResumeArgs": ["--conversation", "{id}"]
+  },
+  {
+    "id": "myflicker",
+    "label": "MyFlicker",
+    "icon": "myflicker",
+    "tint": false,
+    "shortcutLetter": "m",
+    "command": "myflicker",
+    "commandEnv": "HERDR_CHAT_MYFLICKER",
+    "transport": "acp",
+    "acpArgs": ["acp"],
+    "history": {
+      "driver": "myflicker-jsonl",
+      "rootDir": ".myflicker/projects",
+      "envRoot": "TAKUMI_CONFIG_HOME",
+      "alternateRootDirs": [".codeflicker/projects"]
+    },
+    "tuiResumeArgs": ["-r", "{id}"]
+  }
+]

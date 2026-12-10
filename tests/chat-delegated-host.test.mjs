@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { randomBytes, randomUUID } from "node:crypto";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { providerStatuses } from "../runtime/providers/registry.mjs";
 
 const moduleBody = (source) => source.replace(/^import .*?;\s*$/gm, "").replace(/^export /gm, "");
 
@@ -11,18 +14,16 @@ const [connectionSource, storeSource, utilSource] = await Promise.all([
   readFile(new URL("../mods/chat/util.js", import.meta.url), "utf8"),
 ]);
 
-function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = [], hcResult } = {}) {
-  const util = new Function(
-    "svg", "image", "div", "h_flex", "appHome", "settings", "randomBytes", "randomUUID",
-    `${moduleBody(utilSource)}\nreturn { MOD, PROVIDERS, DEFAULT_PROVIDER, hexId, message, typedText, providerFromAgentKey };`,
-  )(() => ({}), () => ({}), () => ({}), () => ({}), () => appHome, () => ({}), randomBytes, randomUUID);
-  const { Store } = new Function("typedText", `${moduleBody(storeSource)}\nreturn { Store };`)(util.typedText);
+function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = [], hcResult, registryRecords = null, registryGate = null, onRegistryStart = null } = {}) {
   const files = new Map([
     [`${appHome}/mods/chat/config.json`, JSON.stringify(config)],
     [`${appHome}/data/herdr-chat/settings.json`, JSON.stringify(settings)],
   ]);
   const started = [];
   const links = [];
+  const registryCalls = [];
+  const records = registryRecords ?? providerStatuses({ appHome }).map((provider) => ({ ...provider, installed: false, resolvedCommand: null }));
+  const registryCache = new Map();
   const clock = { value: 1_000 };
   const link = new FakeLink();
   const readTextFile = async (path) => {
@@ -30,9 +31,29 @@ function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = []
     if (path.includes("/chats/")) return JSON.stringify({ chat: path.split("/").at(-1).replace(/\.json$/, ""), pid: 41, port: 4171, token: "secret" });
     return null;
   };
+  const exec = async (command, args) => {
+    registryCalls.push({ command, args });
+    if ((command !== config.node && command !== "node")
+      || args[0] !== `${appHome}/data/quartz/providers/registry.mjs`
+      || args[1] !== "providers" || args[2] !== "--app-home" || args[3] !== appHome) {
+      return { code: 1, stdout: "", stderr: "unexpected command" };
+    }
+    onRegistryStart?.();
+    if (registryGate) await registryGate;
+    return { code: 0, stdout: JSON.stringify(records), stderr: "" };
+  };
+  const util = new Function(
+    "svg", "image", "div", "h_flex", "appHome", "exec", "readTextFile", "settings", "setShared", "shared", "randomBytes", "randomUUID",
+    `${moduleBody(utilSource)}\nreturn { MOD, PROVIDERS, DEFAULT_PROVIDER, hexId, message, typedText, providerFromAgentKey, providerRegistryReady };`,
+  )(
+    () => ({}), () => ({}), () => ({}), () => ({}), () => appHome,
+    exec, readTextFile, () => ({}), (key, value) => registryCache.set(key, value), (key) => registryCache.get(key), randomBytes, randomUUID,
+  );
+  const { Store } = new Function("typedText", `${moduleBody(storeSource)}\nreturn { Store };`)(util.typedText);
+  let knownAgentsCalls = 0;
   const connection = new Function(
     "appHome", "hc", "knownAgents", "readTextFile", "terminals", "openLink", "Store",
-    "DEFAULT_PROVIDER", "MOD", "PROVIDERS", "hexId", "message", "typedText", "providerFromAgentKey", "Date",
+    "DEFAULT_PROVIDER", "MOD", "PROVIDERS", "hexId", "message", "typedText", "providerFromAgentKey", "providerRegistryReady", "Date",
     `${moduleBody(connectionSource)}\nreturn { delegationAdapter, Connection, NotTaken, readConfig };`,
   )(
     () => appHome,
@@ -40,7 +61,10 @@ function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = []
       started.push(args);
       return hcResult ?? { code: 0, stdout: JSON.stringify({ address: "t-parent child" }), stderr: "" };
     },
-    async () => agents,
+    async () => {
+      knownAgentsCalls += 1;
+      return typeof agents === "function" ? agents() : agents;
+    },
     readTextFile,
     () => [],
     async () => { links.push(link); return link; },
@@ -52,9 +76,10 @@ function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = []
     util.message,
     util.typedText,
     util.providerFromAgentKey,
+    util.providerRegistryReady,
     { now: () => clock.value },
   );
-  return { ...connection, files, started, links, link, appHome, clock };
+  return { ...connection, files, started, links, link, appHome, clock, registryCalls, knownAgentsCalls: () => knownAgentsCalls, providerRegistryReady: util.providerRegistryReady };
 }
 
 class FakeLink {
@@ -115,6 +140,7 @@ function config({ host = "/app/bin/herdr-chat-subagent.mjs", node = "/opt/node",
 }
 
 async function startDelegatedHost(runtime, { id = "chat-0123456789", provider = "codex", parentTerminal = "t-main", onUpdate = () => {} } = {}) {
+  await runtime.providerRegistryReady();
   const cx = fakeCx(runtime.clock);
   const adapter = runtime.delegationAdapter({ cx, cwd: "/work/tree", parentTerminal });
   const host = await adapter.startHost({ id, provider, label: `${provider} #1`, onUpdate });
@@ -176,6 +202,51 @@ test("native provider aliases and configured commands both contribute installed 
   const adapter = runtime.delegationAdapter({ cx: fakeCx(runtime.clock), cwd: "/work/tree", parentTerminal: "t-main" });
 
   assert.deepEqual(await adapter.installedProviders(), ["pi", "claude"]);
+});
+
+test("the first delegated provider list waits for Registry and honors id, app, command, and installed fallbacks", async (t) => {
+  const appHome = await mkdtemp(path.join(os.tmpdir(), "herdr-delegated-providers-"));
+  t.after(() => rm(appHome, { recursive: true, force: true }));
+  const providersFile = path.join(appHome, "data", "quartz", "providers.json");
+  await mkdir(path.dirname(providersFile), { recursive: true });
+  await writeFile(providersFile, JSON.stringify({ providers: [
+    { id: "codex", command: process.execPath, commandEnv: null },
+    { id: "agy", command: process.execPath, commandEnv: null },
+    { id: "myflicker", command: "missing-myflicker", commandEnv: null },
+    { id: "custom-acp", label: "Custom ACP", command: "/opt/custom-bin/acme-agent", commandEnv: null, transport: "acp", acpArgs: ["--stdio"], herdrApp: "acme-app" },
+    { id: "registry-installed", label: "Registry Installed", command: process.execPath, commandEnv: null, transport: "acp", acpArgs: ["--stdio"] },
+  ] }));
+  const registryRecords = providerStatuses({ appHome });
+  let releaseRegistry;
+  const registryGate = new Promise((resolve) => { releaseRegistry = resolve; });
+  let signalRegistryStart;
+  const registryStarted = new Promise((resolve) => { signalRegistryStart = resolve; });
+  const runtime = loadRuntime({
+    appHome,
+    config: config({ pi: "pi-from-config" }),
+    registryRecords,
+    registryGate,
+    onRegistryStart: signalRegistryStart,
+    agents: async () => [
+      { key: "claude-code", installed: true },
+      { key: "codex", installed: false },
+      { key: "antigravity", installed: false },
+      { key: "myflicker", installed: true },
+      { key: "acme-agent", installed: true },
+    ],
+  });
+  const adapter = runtime.delegationAdapter({ cx: fakeCx(runtime.clock), cwd: "/work/tree", parentTerminal: "t-main" });
+  const pending = adapter.installedProviders();
+
+  await registryStarted;
+  assert.equal(runtime.knownAgentsCalls(), 0, "knownAgents mapping must wait for the cold Registry load");
+  releaseRegistry();
+
+  assert.deepEqual(await pending, ["pi", "claude", "myflicker", "custom-acp", "registry-installed"]);
+  assert.deepEqual(runtime.registryCalls, [{
+    command: "/opt/node",
+    args: [`${appHome}/data/quartz/providers/registry.mjs`, "providers", "--app-home", appHome],
+  }]);
 });
 
 test("Connection applies a host patch before its res and reports the live tool as progress", async () => {

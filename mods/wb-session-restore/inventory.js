@@ -97,7 +97,12 @@ async function readChatRegistries(api, appRoot, references) {
   return chats;
 }
 
-function sessionFromArgv(provider, terminal) {
+function sessionFromArgv(provider, terminal, providerRegistry = null) {
+  const record = (Array.isArray(providerRegistry) ? providerRegistry : []).find((entry) => entry?.id === provider);
+  const template = Array.isArray(record?.tuiResumeArgs) ? record.tuiResumeArgs : [];
+  const placeholder = template.includes("{ref}") ? "{ref}" : "{id}";
+  const marker = template.indexOf(placeholder);
+  const prefix = marker > 0 ? template.slice(0, marker) : [];
   const lists = [terminal?.foreground?.argv, terminal?.argv].filter(Array.isArray);
   const readOption = (argv, options) => {
     for (const option of options) {
@@ -109,15 +114,20 @@ function sessionFromArgv(provider, terminal) {
     return null;
   };
   for (const argv of lists) {
-    let ref = null;
-    if (provider === "pi") ref = readOption(argv, ["--session"]);
-    else if (provider === "claude") ref = readOption(argv, ["--resume", "--session-id"]);
-    else if (provider === "agy") ref = readOption(argv, ["--conversation"]);
-    else if (provider === "codex") {
-      const index = argv.indexOf("resume");
+    const option = [...prefix].reverse().find((value) => value.startsWith("-"));
+    let ref = option ? readOption(argv, [option]) : null;
+    if (!ref && prefix.length) {
+      const index = argv.indexOf(prefix.at(-1));
       if (index >= 0) ref = argv.slice(index + 1).find((value) => typeof value === "string" && value && !value.startsWith("-")) ?? null;
     }
-    if (ref) return providerSessionId(provider, ref);
+    if (ref) {
+      const sessionId = providerSessionId(provider, ref, providerRegistry);
+      const sessionFile = record?.history?.driver === "myflicker-jsonl"
+        && (ref.startsWith("/") || /^[A-Za-z]:[\\/]/.test(ref)) && /\.jsonl$/i.test(ref)
+        ? ref
+        : null;
+      if (sessionId) return { sessionId, ...(sessionFile ? { sessionFile } : {}) };
+    }
   }
   return null;
 }
@@ -135,11 +145,11 @@ function lookupKey(provider, terminal, cwd, label) {
   ]);
 }
 
-async function tuiSession(api, appRoot, provider, terminal, cwd, cache) {
+async function tuiSession(api, appRoot, provider, terminal, cwd, cache, providerRegistry = null) {
   const label = terminal.labels?.["herdr-chat.session"] ?? null;
-  const fromLabel = label ? providerSessionId(provider, label) : null;
-  const fromArgv = sessionFromArgv(provider, terminal);
-  if (fromLabel || fromArgv) return { sessionId: fromLabel ?? fromArgv };
+  const fromLabel = label ? providerSessionId(provider, label, providerRegistry) : null;
+  const fromArgv = sessionFromArgv(provider, terminal, providerRegistry);
+  if (fromLabel || fromArgv) return { sessionId: fromLabel ?? fromArgv.sessionId, ...(fromArgv?.sessionFile ? { sessionFile: fromArgv.sessionFile } : {}) };
   // The local chat host cannot inspect a process running on another machine.
   if (remoteName(terminal.address)) return null;
   const key = lookupKey(provider, terminal, cwd, label);
@@ -162,6 +172,20 @@ async function tuiSession(api, appRoot, provider, terminal, cwd, cache) {
 
 function paneTerminal(pane) {
   return nonempty(pane?.terminal) ?? nonempty(pane?.content?.terminal) ?? null;
+}
+
+const SHELLS = new Set(["bash", "dash", "fish", "ksh", "nu", "pwsh", "sh", "zsh", "cmd", "powershell"]);
+
+function hasPotentialAgentProcess(terminal) {
+  const program = [terminal?.foreground?.argv?.[0], terminal?.argv?.[0], terminal?.foreground?.command, terminal?.program?.command]
+    .find((value) => typeof value === "string" && value.trim());
+  if (program) {
+    const match = /^(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(program.trim());
+    const command = match?.[1] ?? match?.[2] ?? match?.[3] ?? "";
+    const name = command.split(/[\\/]/).at(-1).replace(/\.(?:exe|cmd|bat)$/i, "").toLowerCase();
+    if (!SHELLS.has(name)) return true;
+  }
+  return Boolean(terminal?.agent || terminal?.provider || terminal?.status?.app || terminal?.program?.key);
 }
 
 function savedProcessAddresses(snapshot) {
@@ -320,6 +344,15 @@ export async function captureInventory(api, { savedSnapshot = null, lookupCache 
       snapshotTerminals.push(terminal);
     }
 
+    const savedAgent = (savedSnapshot?.spaces ?? []).some((space) =>
+      (space.tabs ?? []).some((tab) => (tab.panes ?? []).some((pane) => pane?.kind === "agent")));
+    const currentAgent = snapshotTerminals.some(hasPotentialAgentProcess);
+    let providerRegistry = Array.isArray(api.providerRegistry) ? api.providerRegistry : null;
+    if (!providerRegistry && (savedAgent || currentAgent)) {
+      try { providerRegistry = await runStateCli(api, appRoot, "providers"); }
+      catch { providerRegistry = null; }
+    }
+
     const terminalByAddress = new Map(snapshotTerminals.map((terminal) => [terminal.address, terminal]));
     const layoutNodes = layoutNodesById(currentTabs);
     const tuiSessions = {};
@@ -328,11 +361,11 @@ export async function captureInventory(api, { savedSnapshot = null, lookupCache 
       const content = layoutNodes.get(pane.pane)?.content;
       const address = paneTerminal(pane) ?? nonempty(content?.terminal);
       const terminal = address ? terminalByAddress.get(address) : null;
-      const provider = providerForTerminal(terminal) ?? providerForTerminal(pane);
+      const provider = providerForTerminal(terminal, providerRegistry) ?? providerForTerminal(pane, providerRegistry);
       const parentSpace = spaces.find((space) => space.tabs?.some((tab) => tab.id === pane.tab));
       const cwd = terminal?.foreground?.cwd ?? terminal?.cwd ?? pane?.cwd ?? parentSpace?.folder ?? null;
       const session = provider && terminal && cwd
-        ? await tuiSession(api, appRoot, provider, terminal, cwd, lookupCache)
+        ? await tuiSession(api, appRoot, provider, terminal, cwd, lookupCache, providerRegistry)
         : null;
       if (address && session) tuiSessions[address] = session;
       currentPanes.push({
@@ -342,6 +375,7 @@ export async function captureInventory(api, { savedSnapshot = null, lookupCache 
         ...(address ? { terminal: address } : {}),
         ...(provider ? { provider } : {}),
         ...(session?.sessionId ? { sessionId: session.sessionId } : {}),
+        ...(session?.sessionFile ? { sessionFile: session.sessionFile } : {}),
       });
     }
 
@@ -362,9 +396,9 @@ export async function captureInventory(api, { savedSnapshot = null, lookupCache 
     }
 
     const activeSpaceId = spaces.find((space) => space?.active)?.id ?? null;
-    const snapshot = normalizeSnapshot(createSnapshot({ spaces, activeSpaceId, paneTrees, panes: currentPanes, terminals: snapshotTerminals, chats, tuiSessions }));
+    const snapshot = normalizeSnapshot(createSnapshot({ spaces, activeSpaceId, paneTrees, panes: currentPanes, terminals: snapshotTerminals, chats, tuiSessions, providerRegistry }), providerRegistry);
     if (!snapshot) return unavailable("snapshot-unavailable");
-    return { ready: true, snapshot, currentSpaces, liveTerminals };
+    return { ready: true, snapshot, currentSpaces, liveTerminals, providerRegistry };
   } catch {
     return unavailable("inventory-read-failed");
   }
