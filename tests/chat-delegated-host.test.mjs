@@ -8,11 +8,13 @@ import { providerStatuses } from "../runtime/providers/registry.mjs";
 
 const moduleBody = (source) => source.replace(/^import .*?;\s*$/gm, "").replace(/^export /gm, "");
 
-const [connectionSource, storeSource, utilSource] = await Promise.all([
+const [connectionSource, storeSource, utilSource, delegationSource] = await Promise.all([
   readFile(new URL("../mods/chat/connection.js", import.meta.url), "utf8"),
   readFile(new URL("../mods/chat/store.js", import.meta.url), "utf8"),
   readFile(new URL("../mods/chat/util.js", import.meta.url), "utf8"),
+  readFile(new URL("../mods/chat/delegation.js", import.meta.url), "utf8"),
 ]);
+const { DelegationController } = new Function("randomUUID", `${moduleBody(delegationSource)}\nreturn { DelegationController };`)(randomUUID);
 
 function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = [], hcResult, registryRecords = null, registryGate = null, onRegistryStart = null } = {}) {
   const files = new Map([
@@ -139,10 +141,10 @@ function config({ host = "/app/bin/herdr-chat-subagent.mjs", node = "/opt/node",
   return { host, node, hc, ...commands };
 }
 
-async function startDelegatedHost(runtime, { id = "chat-0123456789", provider = "codex", parentTerminal = "t-main", onUpdate = () => {} } = {}) {
+async function startDelegatedHost(runtime, { id = "chat-0123456789", provider = "codex", parentTerminal = "t-main", cwd = "/work/tree", onUpdate = () => {} } = {}) {
   await runtime.providerRegistryReady();
   const cx = fakeCx(runtime.clock);
-  const adapter = runtime.delegationAdapter({ cx, cwd: "/work/tree", parentTerminal });
+  const adapter = runtime.delegationAdapter({ cx, cwd, parentTerminal });
   const host = await adapter.startHost({ id, provider, label: `${provider} #1`, onUpdate });
   return { host, cx };
 }
@@ -159,13 +161,18 @@ function request(link, op, occurrence = 0) {
   return link.sent.filter((record) => record.t === "req" && record.op === op)[occurrence];
 }
 
-async function settleWithin(promise, description, ms = 100) {
+async function observeWithin(promise, ms = 100) {
   let timer;
   const outcome = await Promise.race([
     promise.then((value) => ({ state: "fulfilled", value }), (error) => ({ state: "rejected", error })),
     new Promise((resolve) => { timer = setTimeout(() => resolve({ state: "pending" }), ms); }),
   ]);
   clearTimeout(timer);
+  return outcome;
+}
+
+async function settleWithin(promise, description, ms = 100) {
+  const outcome = await observeWithin(promise, ms);
   assert.notEqual(outcome.state, "pending", `${description} did not settle`);
   return outcome;
 }
@@ -249,6 +256,24 @@ test("the first delegated provider list waits for Registry and honors id, app, c
   }]);
 });
 
+test("delegationAdapter reads a dynamic cwd when the delegated host starts", async () => {
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  let cwd = "/work/old-tree";
+  let reads = 0;
+  const adapter = runtime.delegationAdapter({
+    cx: fakeCx(runtime.clock),
+    cwd: () => { reads++; return cwd; },
+    parentTerminal: "t-main",
+  });
+  cwd = "/work/current-tree";
+  await adapter.startHost({ id: "dynamic-cwd", provider: "codex", label: "Codex #1", onUpdate() {} });
+
+  const args = runtime.started[0];
+  const cwdArgs = args.flatMap((arg, i) => arg === "--cwd" ? [args[i + 1]] : []);
+  assert.deepEqual(cwdArgs, ["/work/current-tree", "/work/current-tree"]);
+  assert.equal(reads, 1, "the cwd callback is sampled once at host startup");
+});
+
 test("Connection applies a host patch before its res and reports the live tool as progress", async () => {
   const updates = [];
   const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
@@ -263,8 +288,19 @@ test("Connection applies a host patch before its res and reports the live tool a
   ]);
 
   assert.deepEqual(await sending, { disposition: "started" });
-  assert.deepEqual(updates.at(-1), { progress: "Read src/main.js" }, "the patch is applied before the send acknowledgement is observed");
+  assert.deepEqual(updates.at(-1), { status: "running", progress: "Read src/main.js" }, "provider output accepts the prompt before the send acknowledgement is observed");
   host.close();
+
+  const startedUpdates = [];
+  const startedRuntime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host: startedHost } = await startDelegatedHost(startedRuntime, { onUpdate: (update) => startedUpdates.push(update) });
+  const startedSend = startedHost.send({ text: "Start without provider output" });
+  await until(() => request(startedRuntime.link, "send"), "the send request without provider output");
+  const startedReq = request(startedRuntime.link, "send");
+  startedRuntime.link.respond(startedReq.id, { disposition: "started" });
+  assert.deepEqual(await startedSend, { disposition: "started" });
+  assert.deepEqual(startedUpdates, [{ status: "running", progress: "Working" }], "a started acknowledgement reports running exactly once even without a provider patch");
+  startedHost.close();
 });
 
 test("a pending prompt is rejected when its optimistic user row is removed", async () => {
@@ -326,7 +362,7 @@ test("a rejected send ACK cannot become an accepted run after an optimistic work
   host.close();
 });
 
-test("pending sends keep watching through completion and report tool progress before resolving", async () => {
+test("an early provider echo and working phase do not accept a pending send", async () => {
   const updates = [];
   const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
   const { host } = await startDelegatedHost(runtime, { onUpdate: (update) => updates.push(update) });
@@ -335,44 +371,274 @@ test("pending sends keep watching through completion and report tool progress be
   const sendReq = request(runtime.link, "send");
   const user = { id: "user-optimistic-2", kind: "user", text: "Run the task", source: "composer", ts: 11 };
   runtime.link.push([
-    { t: "patch", seq: 1, state: { phase: "idle" }, upsert: [user] },
+    { t: "patch", seq: 1, state: { phase: "working" }, upsert: [user] },
+    // Antigravity emits its user echo and run_started before it writes session/prompt.
+    { t: "patch", seq: 2, state: {}, upsert: [{ ...user, ts: 12 }] },
     { t: "res", id: sendReq.id, ok: true, data: { disposition: "pending" } },
   ]);
-  runtime.link.patch(2, { phase: "working" }, [
-    { id: "tool-2", kind: "tool", title: "Search repository", status: "running" },
+  const outcome = await observeWithin(sending, 20);
+  assert.equal(outcome.state, "pending", "optimistic user state, the provider echo, and working phase are not acceptance evidence");
+  assert.equal(updates.some((update) => update.status === "running"), false);
+  host.close();
+});
+
+test("a pending send settles on provider output while the run remains active", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update) => updates.push(update) });
+  const sending = host.send({ text: "Run the task" });
+  await until(() => request(runtime.link, "send"), "the send request");
+  const sendReq = request(runtime.link, "send");
+  const user = { id: "user-optimistic-3", kind: "user", text: "Run the task", source: "composer", ts: 11 };
+  runtime.link.push([
+    { t: "patch", seq: 1, state: { phase: "working" }, upsert: [user] },
+    { t: "res", id: sendReq.id, ok: true, data: { disposition: "pending" } },
   ]);
-  await until(() => updates.some((update) => update.progress === "Search repository"), "tool progress");
 
   let settled = false;
   sending.finally(() => { settled = true; }).catch(() => {});
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(settled, false, "the send remains monitored until this run reaches a terminal phase");
+  assert.equal(settled, false, "the pending ACK and optimistic state do not settle the send");
 
-  runtime.link.patch(3, { phase: "idle" }, [
-    { id: "answer-1", kind: "assistant", text: "Finished", streaming: false },
+  runtime.link.patch(2, { phase: "working" }, [
+    { id: "assistant-1", kind: "assistant", text: "Searching the repository", streaming: true },
   ]);
-  const outcome = await settleWithin(sending, "a completed pending prompt");
+  const outcome = await settleWithin(sending, "provider output while its turn is running");
   assert.equal(outcome.state, "fulfilled");
   assert.deepEqual(outcome.value, { disposition: "pending" });
+  assert.equal(updates.some((update) => update.status === "running"), true);
+
+  runtime.link.patch(3, { phase: "working" }, [
+    { id: "tool-2", kind: "tool", title: "Search repository", status: "running" },
+  ]);
+  await until(() => updates.some((update) => update.progress === "Search repository"), "tool progress after send settled");
+  runtime.link.patch(4, { phase: "idle" }, [
+    { id: "assistant-1", kind: "assistant", text: "Finished", streaming: false },
+  ]);
+  await until(() => updates.some((update) => update.status === "completed"), "the separate turn completion update");
   assert.deepEqual(updates.at(-1), { status: "completed", result: "Finished" });
   host.close();
 });
 
-test("images are attached through Connection before their returned paths are sent", async () => {
+test("a pending send rejects when the host exits or errors before accepting it", async () => {
+  for (const terminal of [
+    { name: "exit", state: { phase: "exited" }, expected: /exited before accepting/ },
+    { name: "error", state: { phase: "error", error: "provider startup failed" }, expected: /provider startup failed/ },
+  ]) {
+    const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+    const { host } = await startDelegatedHost(runtime);
+    const sending = host.send({ text: `Fail before acceptance: ${terminal.name}` });
+    await until(() => request(runtime.link, "send"), "the send request");
+    const sendReq = request(runtime.link, "send");
+    runtime.link.push([
+      { t: "patch", seq: 1, state: { phase: "working" }, upsert: [{ id: `user-${terminal.name}`, kind: "user", text: `Fail before acceptance: ${terminal.name}`, source: "composer", ts: 20 }] },
+      { t: "patch", seq: 2, state: terminal.state },
+      { t: "res", id: sendReq.id, ok: true, data: { disposition: "pending" } },
+    ]);
+    const outcome = await settleWithin(sending, `${terminal.name} before acceptance`);
+    assert.equal(outcome.state, "rejected", `${terminal.name} before acceptance rejects`);
+    assert.match(outcome.error.message, terminal.expected);
+    host.close();
+  }
+});
+
+test("an error-only assistant item does not falsely accept a pending send", async () => {
   const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
   const { host } = await startDelegatedHost(runtime);
+  const sending = host.send({ text: "Reject without accepting" });
+  await until(() => request(runtime.link, "send"), "the send request");
+  const sendReq = request(runtime.link, "send");
+  runtime.link.push([
+    { t: "patch", seq: 1, state: { phase: "working" }, upsert: [{ id: "user-error-only", kind: "user", text: "Reject without accepting", source: "composer", ts: 21 }] },
+    { t: "patch", seq: 2, state: { phase: "error", error: "host failed" }, upsert: [{ id: "assistant-error-only", kind: "assistant", text: "", streaming: false, stopReason: "error", error: "provider failed" }] },
+    { t: "res", id: sendReq.id, ok: true, data: { disposition: "pending" } },
+  ]);
+  const outcome = await settleWithin(sending, "an error-only assistant item");
+  assert.equal(outcome.state, "rejected");
+  assert.match(outcome.error.message, /provider failed/, "the assistant item's non-empty error is the most specific failure");
+  host.close();
+});
+
+test("provider output before a pending ACK settles the send when the ACK arrives", async () => {
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime);
+  const sending = host.send({ text: "Output before pending ACK" });
+  await until(() => request(runtime.link, "send"), "the send request");
+  const sendReq = request(runtime.link, "send");
+  runtime.link.push([
+    { t: "patch", seq: 1, state: { phase: "working" }, upsert: [{ id: "user-before-ack", kind: "user", text: "Output before pending ACK", source: "composer", ts: 23 }] },
+    { t: "patch", seq: 2, state: { phase: "working" }, upsert: [{ id: "assistant-before-ack", kind: "assistant", text: "Accepted", streaming: true }] },
+    { t: "res", id: sendReq.id, ok: true, data: { disposition: "pending" } },
+  ]);
+
+  const outcome = await settleWithin(sending, "provider output before the pending ACK");
+  assert.equal(outcome.state, "fulfilled");
+  assert.deepEqual(outcome.value, { disposition: "pending" });
+  host.close();
+});
+
+test("a pending send rejects on bye before provider acceptance", async () => {
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime);
+  const sending = host.send({ text: "Bye before acceptance" });
+  await until(() => request(runtime.link, "send"), "the send request");
+  const sendReq = request(runtime.link, "send");
+  runtime.link.push([
+    { t: "patch", seq: 1, state: { phase: "working" }, upsert: [{ id: "user-bye", kind: "user", text: "Bye before acceptance", source: "composer", ts: 24 }] },
+    { t: "bye", reason: "host shutdown" },
+    { t: "res", id: sendReq.id, ok: true, data: { disposition: "pending" } },
+  ]);
+
+  const outcome = await settleWithin(sending, "bye before acceptance");
+  assert.equal(outcome.state, "rejected");
+  assert.match(outcome.error.message, /exited before accepting/);
+  host.close();
+});
+
+test("a pending send rejects when the connection drops before provider output", async () => {
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime);
+  const sending = host.send({ text: "Disconnect before acceptance" });
+  await until(() => request(runtime.link, "send"), "the send request");
+  const sendReq = request(runtime.link, "send");
+  runtime.link.push([
+    { t: "patch", seq: 1, state: { phase: "working" }, upsert: [{ id: "user-disconnect", kind: "user", text: "Disconnect before acceptance", source: "composer", ts: 25 }] },
+    { t: "res", id: sendReq.id, ok: true, data: { disposition: "pending" } },
+  ]);
+  await new Promise((resolve) => setImmediate(resolve));
+  runtime.link.close();
+
+  const outcome = await settleWithin(sending, "connection loss before acceptance");
+  assert.equal(outcome.state, "rejected");
+  assert.match(outcome.error.message, /before accepting/);
+  host.close();
+});
+
+test("the real delegation controller settles dispatch on adapter acceptance and closes the socket", async () => {
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const cx = fakeCx(runtime.clock);
+  const adapter = runtime.delegationAdapter({ cx, cwd: "/work/tree", parentTerminal: "t-main" });
+  const controller = new DelegationController({
+    installedProviders: adapter.installedProviders,
+    startHost: adapter.startHost,
+    now: () => runtime.clock.value,
+  });
+  const dispatch = controller.dispatch({ provider: "codex", text: "Delegate to the real adapter" });
+  await until(() => request(runtime.link, "send"), "the controller's send request");
+  const sendReq = request(runtime.link, "send");
+  runtime.link.push([
+    { t: "patch", seq: 1, state: { phase: "working" }, upsert: [{ id: "user-controller", kind: "user", text: "Delegate to the real adapter", source: "composer", ts: 26 }] },
+    { t: "res", id: sendReq.id, ok: true, data: { disposition: "pending" } },
+  ]);
+  const beforeOutput = await observeWithin(dispatch, 20);
+  assert.equal(beforeOutput.state, "pending", "the controller does not publish a run as active from optimistic working state");
+
+  runtime.link.patch(2, { phase: "working" }, [{ id: "assistant-controller", kind: "assistant", text: "Working", streaming: true }]);
+  const run = await settleWithin(dispatch, "controller dispatch on provider output");
+  assert.equal(run.state, "fulfilled");
+  assert.equal(run.value.status, "running");
+  assert.equal(runtime.link.closed, false, "the accepted run keeps its event channel while active");
+
+  controller.close();
+  assert.equal(runtime.link.closed, true, "closing the controller closes the real adapter's Connection socket");
+});
+
+test("a provider assistant error overrides a generic host error after acceptance", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update) => updates.push(update) });
+  const sending = host.send({ text: "Run and fail with detail" });
+  await until(() => request(runtime.link, "send"), "the send request");
+  const sendReq = request(runtime.link, "send");
+  runtime.link.push([
+    { t: "patch", seq: 1, state: { phase: "working" }, upsert: [{ id: "user-fail-detail", kind: "user", text: "Run and fail with detail", source: "composer", ts: 22 }] },
+    { t: "res", id: sendReq.id, ok: true, data: { disposition: "pending" } },
+  ]);
+  runtime.link.patch(2, { phase: "working" }, [{ id: "assistant-fail-detail", kind: "assistant", text: "Started", streaming: true }]);
+  const outcome = await settleWithin(sending, "provider acceptance before its failure");
+  assert.equal(outcome.state, "fulfilled");
+
+  runtime.link.patch(3, { phase: "error", error: "generic host failure" }, [
+    { id: "assistant-fail-detail", kind: "assistant", text: "Started", streaming: false, stopReason: "error", error: "specific provider failure" },
+  ]);
+  await until(() => updates.some((update) => update.status === "failed"), "the assistant error update");
+  assert.deepEqual(updates.at(-1), { status: "failed", error: "specific provider failure" });
+  host.close();
+});
+
+test("provider output in a snapshot settles a pending send without another patch", async () => {
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime);
+  const sending = host.send({ text: "Snapshot has provider output" });
+  await until(() => request(runtime.link, "send"), "the send request");
+  const sendReq = request(runtime.link, "send");
+  runtime.link.push([
+    { t: "res", id: sendReq.id, ok: true, data: { disposition: "pending" } },
+    { t: "snapshot", seq: 2, state: { phase: "working" }, items: [
+      { id: "user-snapshot", kind: "user", text: "Snapshot has provider output", source: "composer", ts: 27 },
+      { id: "thinking-snapshot", kind: "thinking", text: "Inspecting the request", streaming: true },
+    ] },
+  ]);
+
+  const outcome = await settleWithin(sending, "provider output carried by a snapshot");
+  assert.equal(outcome.state, "fulfilled");
+  assert.deepEqual(outcome.value, { disposition: "pending" });
+  host.close();
+});
+
+test("an error notice followed by idle rejects a pending send without accepting it", async () => {
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime);
+  const sending = host.send({ text: "No output after the rejection" });
+  await until(() => request(runtime.link, "send"), "the send request");
+  const sendReq = request(runtime.link, "send");
+  runtime.link.push([
+    { t: "patch", seq: 1, state: { phase: "working" }, upsert: [{ id: "user-notice-fail", kind: "user", text: "No output after the rejection", source: "composer", ts: 28 }] },
+    { t: "res", id: sendReq.id, ok: true, data: { disposition: "pending" } },
+  ]);
+  runtime.link.patch(2, { phase: "idle" }, [{ id: "notice-rejection", kind: "notice", level: "error", text: "provider refused the prompt" }]);
+
+  const outcome = await settleWithin(sending, "an error notice and idle state before acceptance");
+  assert.equal(outcome.state, "rejected");
+  assert.match(outcome.error.message, /provider refused the prompt/);
+  host.close();
+});
+
+test("images are attached through Connection before their returned paths are sent", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update) => updates.push(update) });
+  let attachReq;
   runtime.link.onSend = (record) => {
-    if (record.t === "req" && record.op === "attach_image") runtime.link.respond(record.id, { path: "/app/data/attached/screenshot.png" });
+    if (record.t === "req" && record.op === "attach_image") attachReq = record;
   };
   const sending = host.send({ text: "What is in this?", images: ["/tmp/screenshot.png"] });
+  await until(() => request(runtime.link, "attach_image"), "the image attach request");
+  runtime.link.patch(1, { phase: "working" }, [
+    { id: "tool-during-attach", kind: "tool", title: "Prior tool", status: "running" },
+  ]);
+  const beforeSend = await observeWithin(sending, 20);
+  assert.equal(beforeSend.state, "pending", "provider output while attaching an image cannot accept a send that has not been emitted");
+  assert.equal(updates.some((update) => update.status === "running"), false);
+
+  runtime.link.respond(attachReq.id, { path: "/app/data/attached/screenshot.png" });
   await until(() => request(runtime.link, "send"), "the send request after image attach");
   const sendReq = request(runtime.link, "send");
   assert.deepEqual(runtime.link.sent.find((record) => record.op === "attach_image"), {
     t: "req", id: "m1", op: "attach_image", path: "/tmp/screenshot.png",
   });
   assert.deepEqual(sendReq.images, ["/app/data/attached/screenshot.png"]);
-  runtime.link.respond(sendReq.id, { disposition: "started" });
+  runtime.link.push([
+    { t: "patch", seq: 2, state: { phase: "working" }, upsert: [
+      { id: "tool-during-attach", kind: "tool", title: "Prior tool updated", status: "running" },
+    ] },
+    { t: "patch", seq: 3, state: { phase: "working" }, upsert: [
+      { id: "tool-after-send", kind: "tool", title: "Inspect attached image", status: "running" },
+    ] },
+    { t: "res", id: sendReq.id, ok: true, data: { disposition: "started" } },
+  ]);
   assert.deepEqual(await sending, { disposition: "started" });
+  assert.deepEqual(updates, [{ status: "running", progress: "Inspect attached image" }], "only fresh post-send output becomes progress, with no duplicate running update");
   host.close();
 });
 

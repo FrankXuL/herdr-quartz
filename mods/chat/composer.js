@@ -73,7 +73,12 @@ export const skillToken = (s) => ({ id: `skill:${s.command}`, text: `/${s.comman
 
 // A leading @provider is a route for a new delegated task. Its text keeps the
 // target stable in a recovered draft; the rendered pill makes that routing visible.
-export const delegationToken = (provider, label) => ({ id: `delegation:${provider}`, text: `@${provider}`, label });
+function providerDisplayName(provider, label) {
+  const display = typeof label === "string" ? label.replace(/^(?:New task|Failed new task|Saved draft) · /, "") : "";
+  return display || provider.replace(/[-_]/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+export const delegationToken = (provider, label) => ({ id: `delegation:${provider}`, text: `@${provider}`, label: providerDisplayName(provider, label) });
 
 // An image chip's thumbnail: a fixed box, so the composer keeps its height while the image loads.
 const THUMB = { w: 64, h: 48 };
@@ -100,6 +105,7 @@ export class Composer {
       this.value = this.ta.value();
       this.cursor = editEnd(before, this.value);
       if (this.history && this.value !== this.history.text) this.history = null;
+      this.invalidateMovedDelegation();
       this.pillTyped(before);
       onChange?.(cx);
     });
@@ -127,7 +133,7 @@ export class Composer {
     const tokens = this.skillSpans(text);
     const targetText = provider ? `@${provider}` : "";
     if (provider && text.startsWith(targetText) && (text.length === targetText.length || /\s/.test(text[targetText.length] ?? ""))) {
-      tokens.push({ range: { start: 0, end: provider.length + 1 }, token: delegationToken(provider, label ?? `New task · ${provider}`) });
+      tokens.push({ range: { start: 0, end: provider.length + 1 }, token: delegationToken(provider, label) });
       tokens.sort((a, b) => a.range.start - b.range.start);
     }
     this.ta.set_value(tokens.length ? { text, tokens } : text);
@@ -158,6 +164,34 @@ export class Composer {
   delegationTarget() {
     const pill = this.delegationPill();
     return pill ? { provider: pill.token.id.slice("delegation:".length), label: pill.token.label } : null;
+  }
+
+  // When text is inserted before a routed prefix, keep its visible @provider
+  // text but discard the route token. That makes the edit an ordinary prompt.
+  invalidateMovedDelegation() {
+    const token = this.tokens().find((entry) => entry.token.id.startsWith("delegation:")
+      && (entry.range.start !== 0 || this.value.slice(entry.range.start, entry.range.end) !== entry.token.text));
+    if (token) this.keepDelegationText(token);
+  }
+
+  keepDelegationText(entry) {
+    const cursor = this.cursor;
+    const visible = this.value.slice(entry.range.start, entry.range.end);
+    this.ta.set_selected_range(entry.range);
+    this.ta.replace(visible);
+    this.value = this.ta.value();
+    this.cursor = cursor;
+    this.ta.set_selected_range({ start: cursor, end: cursor });
+  }
+
+  // A child chat cannot route a target. Drop its token while keeping @provider
+  // in the prompt as ordinary visible text.
+  demoteDelegation() {
+    const target = this.tokens().find((entry) => entry.token.id.startsWith("delegation:"));
+    if (!target) return false;
+    this.keepDelegationText(target);
+    this.menu = null;
+    return true;
   }
 
   // A draft snapshot keeps the raw text, target, images, and the sendable text
@@ -201,7 +235,7 @@ export class Composer {
     this.chips = (draft.images ?? []).map((im) => {
       im.size ??= null;
       im.label ??= baseName(im.path);
-      im.pending = false;
+      im.pending ??= false;
       return im;
     });
     this.menu = null;
@@ -284,21 +318,25 @@ export class Composer {
     const m = this.menu;
     const start = m?.start ?? 0;
     const end = start + 1 + (m?.query?.length ?? 0);
+    const hasFollowingSpace = /\s/.test(this.value[end] ?? "");
     this.ta.set_selected_range({ start, end });
     this.ta.replace_with_token(delegationToken(provider, label));
-    this.ta.replace(" ");
+    if (!hasFollowingSpace) this.ta.replace(" ");
     this.value = this.ta.value();
     this.cursor = start + provider.length + 2;
+    this.ta.set_selected_range({ start: this.cursor, end: this.cursor });
     this.menu = null;
   }
 
   removeDelegation() {
     const pill = this.delegationPill();
     if (!pill) return false;
-    this.ta.set_selected_range(pill.range);
+    const end = pill.range.end + (this.value[pill.range.end] === " " ? 1 : 0);
+    this.ta.set_selected_range({ start: pill.range.start, end });
     this.ta.replace("");
     this.value = this.ta.value();
     this.cursor = pill.range.start;
+    this.ta.set_selected_range({ start: this.cursor, end: this.cursor });
     return true;
   }
 
@@ -364,9 +402,9 @@ export class Composer {
       const start = head.length - mid[2].length - 1;
       if (!inPill(start)) return { kind: "slash", query: mid[2], start, skillsOnly: true };
     }
-    const at = /(^|\s)@([^\s@]*)$/.exec(v);
+    const at = /(^|\s)@([^\s@]*)$/.exec(head);
     if (at) {
-      const start = v.length - at[2].length - 1;
+      const start = head.length - at[2].length - 1;
       if (!inPill(start)) return { kind: start === 0 ? "mentions" : "files", query: at[2], start };
     }
     return null;
@@ -382,15 +420,16 @@ export class Composer {
   // Replace the selected "@query" with "@path ", preserving any inline pills.
   insertFile(path) {
     const m = this.menu ?? this.wanted();
-    const at = /(^|\s)@([^\s@]*)$/.exec(this.value);
-    const query = m?.query ?? at?.[2];
-    const start = m?.start ?? (at ? this.value.length - at[2].length - 1 : null);
+    const query = m?.query;
+    const start = m?.start;
     if (start == null || query == null) return false;
     const end = start + 1 + query.length;
+    const hasFollowingSpace = /\s/.test(this.value[end] ?? "");
     this.ta.set_selected_range({ start, end });
-    this.ta.replace(`@${path} `);
+    this.ta.replace(`@${path}${hasFollowingSpace ? "" : " "}`);
     this.value = this.ta.value();
     this.cursor = start + path.length + 2;
+    this.ta.set_selected_range({ start: this.cursor, end: this.cursor });
     this.menu = null;
     return true;
   }
@@ -421,9 +460,11 @@ export class Composer {
       .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(draft.kind === "failed" ? t.blocked : t.dim)
         .child(`${draft.kind === "failed" ? "Failed new task" : "Saved draft"} · ${draft.label ?? "Message draft"}`))
       .child(div().id(`delegation-recovery-restore-${draft.id}`).flex_none().cursor_pointer().text_size(11).text_color(t.accent)
-        .on_click((_e, cx) => { cx.stop_propagation(); c.restoreRecovery?.(draft.id, cx); }).child("Restore")));
+        .on_click((_e, cx) => { cx.stop_propagation(); c.restoreRecovery?.(draft.id, cx); }).child("Restore"))
+      .child(div().id(`delegation-recovery-dismiss-${draft.id}`).flex_none().cursor_pointer().text_color(t.dim)
+        .on_click((_e, cx) => { cx.stop_propagation(); c.dismissRecovery?.(draft.id, cx); }).child(icon("x", 11))));
     const working = c.working;
-    const typed = Boolean(this.value.trim() || this.chips.length);
+    const typed = this.hasContent();
     const stop = working && !typed;
     // The composer has the keyboard here: a stop key the field keeps (Ctrl+C off macOS) wouldn't stop.
     const stopKey = keyHint("stop", { inFields: true });
@@ -450,7 +491,7 @@ export class Composer {
     const h = Math.max(18, Math.min(22, Math.round(tok.line_height) - 2));
     return h_flex().id("delegation-pill").h(h).px(6).gap(5).items_center().rounded(5).text_size(11.5).font_medium()
       .bg(alpha(t.accent, tok.selected ? 0.3 : 0.18)).text_color(t.accent)
-      .child(icon("sparkles", 11)).child(tok.token.label ?? `New task · ${tok.token.id.slice("delegation:".length)}`)
+      .child(icon("sparkles", 11)).child(`New task · ${tok.token.label ?? tok.token.id.slice("delegation:".length)}`)
       .child(div().id("delegation-pill-remove").cursor_pointer().rounded(3).hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => { cx.stop_propagation(); this.removeDelegation(); cx.notify(); }).child(icon("x", 9)));
   }

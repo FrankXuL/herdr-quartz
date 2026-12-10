@@ -57,7 +57,26 @@ function progressOf(store) {
   return store.state.phase === "compacting" ? "Compacting" : "Working";
 }
 
-/** A client for one delegated chat. It never owns or kills the hc terminal. */
+function isProviderOutput(item) {
+  return item.kind === "assistant" && item.stopReason !== "error"
+    || item.kind === "tool"
+    || item.kind === "thinking"
+    || item.kind === "plan";
+}
+
+function isPromptItem(item, run) {
+  if (item.kind !== "user" || !["composer", "queued"].includes(item.source)) return false;
+  const text = String(item.text ?? "");
+  if (text === run.text || run.text.length > 256_000 && text.startsWith(run.text.slice(0, 256_000))) return true;
+  if (run.images.length && Number(item.images) > 0) return true;
+  return run.text.trimStart().startsWith("/") && Boolean(text);
+}
+
+function runError(run, stateError, fallback) {
+  return run.assistantError || (typeof stateError === "string" && stateError.trim() ? stateError : null) || run.lastError || fallback;
+}
+
+/** #2 only disconnects this client; parent Chat close cleans up its host in #3 per ADR-0001. */
 class DelegatedHost {
   constructor({ cx, connection, onUpdate }) {
     this.cx = cx;
@@ -85,22 +104,22 @@ class DelegatedHost {
     if (rec.t !== "snapshot" && rec.t !== "patch") return;
 
     const run = this.run;
-    if (!run || run.terminal) return;
+    if (!run || run.terminal || !run.baseIds) return;
     const upserts = rec.t === "snapshot" ? rec.items ?? [] : rec.upsert ?? [];
     for (const item of upserts) {
-      if (item.kind === "user" && !run.baseIds.has(item.id)) run.promptIds.add(item.id);
+      if (!run.baseIds.has(item.id) && isPromptItem(item, run)) run.promptIds.add(item.id);
     }
     if (rec.t === "snapshot") {
       const ids = new Set(this.store.items.map((item) => item.id));
       for (const id of run.promptIds) {
-        if (!ids.has(id)) {
+        if (!run.accepted && !ids.has(id)) {
           this.rejectSend(run, new Error("The delegated agent returned the prompt without accepting it"));
           break;
         }
       }
     }
     for (const id of rec.t === "patch" ? rec.remove ?? [] : []) {
-      if (run.promptIds.has(id)) {
+      if (!run.accepted && run.promptIds.has(id)) {
         this.rejectSend(run, new Error("The delegated agent returned the prompt without accepting it"));
         break;
       }
@@ -109,11 +128,16 @@ class DelegatedHost {
     for (const item of upserts) {
       if (run.baseIds.has(item.id)) continue;
       if (item.kind === "notice" && item.level === "error") run.lastError = item.text || "The delegated agent reported an error";
-      if (item.kind === "assistant" && item.stopReason === "error") run.lastError ??= "The delegated agent failed during its turn";
-      if (!run.rejection && run.promptIds.size && (item.kind === "assistant" || item.kind === "tool")) this.acceptPending(run);
-      if (!run.rejection && run.promptIds.size && item.kind === "assistant" && item.streaming === false && this.store.state.phase === "idle") {
-        run.completionPending = true;
+      if (item.kind === "assistant" && item.stopReason === "error") {
+        const detail = typeof item.error === "string" && item.error.trim() ? item.error.trim() : null;
+        if (detail) run.assistantError = detail;
+        run.lastError = detail || run.lastError || "The delegated agent failed during its turn";
       }
+      // The host's initial composer row and `working` phase are optimistic. A
+      // user echo is not enough either: Antigravity emits it before session/prompt.
+      // New provider output is the first wire-level evidence that a pending send
+      // was accepted; error-only assistant rows must not turn a rejection into one.
+      if (isProviderOutput(item)) this.acceptPending(run);
     }
     this.maybeFinish(beforePhase);
     if (run.completionPending && run.accepted) this.queueFinish(run);
@@ -122,36 +146,37 @@ class DelegatedHost {
 
   rejectSend(run, error) {
     if (run.terminal) return;
-    run.rejection ??= error instanceof Error ? error : new Error(String(error));
-    if (run.pending) {
-      run.terminal = true;
-      run.completion.reject(run.rejection);
+    if (run.accepted) {
+      if (!this.closed) this.finish("failed", run.assistantError || message(error));
+      return;
     }
+    run.rejection ??= error instanceof Error ? error : new Error(String(error));
+    run.terminal = true;
+    run.acceptance.reject(run.rejection);
   }
 
   maybeFinish(beforePhase) {
     const run = this.run;
-    if (!run || run.terminal || run.stopRequested || run.rejection) return;
+    if (!run || run.terminal || this.stopRequested || run.rejection) return;
     const phase = this.store.state.phase;
     const busy = phase === "working" || phase === "compacting";
-    if (busy) {
-      run.sawWorking = true;
-      if (run.promptIds.size && !run.rejection) this.acceptPending(run);
-    }
+    if (busy) run.sawWorking = true;
     if (phase === "error" || this.store.state.error) {
-      if (run.accepted) this.finish("failed", this.store.state.error || run.lastError || "The delegated agent failed to start");
-      else this.rejectSend(run, new Error(this.store.state.error || run.lastError || "The delegated agent failed to start"));
+      const error = runError(run, this.store.state.error, "The delegated agent failed to start");
+      if (run.accepted) this.finish("failed", error);
+      else this.rejectSend(run, new Error(error));
       return;
     }
     if (phase === "exited") {
-      if (run.accepted) this.finish("failed", run.lastError || "The delegated agent exited before completing its turn");
-      else this.rejectSend(run, new Error(run.lastError || "The delegated agent exited before accepting the prompt"));
+      const error = runError(run, null, "The delegated agent exited before completing its turn");
+      if (run.accepted) this.finish("failed", error);
+      else this.rejectSend(run, new Error(runError(run, null, "The delegated agent exited before accepting the prompt")));
       return;
     }
     if (!busy && run.sawWorking && (phase === "idle" || beforePhase === "working" || beforePhase === "compacting")) {
       run.completionPending = true;
-      if (run.promptIds.size && !run.accepted) this.acceptPending(run);
       if (run.accepted) this.queueFinish(run);
+      else this.rejectSend(run, new Error(runError(run, null, "The delegated agent ended its turn before confirming the prompt")));
     }
   }
 
@@ -161,13 +186,14 @@ class DelegatedHost {
     text = String(text ?? "");
     images = Array.isArray(images) ? images.map(String) : [];
     if (!text.trim() && !images.length) throw new Error("Nothing to send");
-    const completion = deferred();
-    completion.promise.catch(() => {});
+    const acceptance = deferred();
+    acceptance.promise.catch(() => {});
     const run = this.run = {
-      baseIds: new Set(this.store.items.map((item) => item.id)), promptIds: new Set(),
-      accepted: false, pending: false, sawWorking: false, completionPending: false,
-      rejection: null, stopRequested: false, terminal: false, completion,
-      lastError: null, lastProgress: null, finishQueued: false,
+      baseIds: null, promptIds: new Set(),
+      text, images,
+      accepted: false, sawWorking: false, completionPending: false,
+      rejection: null, terminal: false, acceptance,
+      lastError: null, assistantError: null, lastProgress: null, finishQueued: false,
     };
     const copies = [];
     try {
@@ -175,16 +201,18 @@ class DelegatedHost {
         const attached = await this.connection.req("attach_image", { path }, { timeout: 30000 });
         if (typeof attached.path !== "string" || !attached.path) throw new Error(`Could not attach image ${path}`);
         copies.push(attached.path);
-        if (this.stopRequested || run.stopRequested) {
+        if (this.stopRequested) {
           await this.detachUnused(copies);
           return { disposition: "stopped" };
         }
       }
+      // Ignore host activity while images attach. Only items new relative to this
+      // send boundary can confirm that this prompt was accepted.
+      run.baseIds = new Set(this.store.items.map((item) => item.id));
       const data = await this.connection.req("send", { text, images: copies }, { timeout: DELEGATION_SEND_MS });
+      if (run.rejection) throw run.rejection;
       if (data.disposition === "pending") {
-        run.pending = true;
-        if (run.rejection) throw run.rejection;
-        await run.completion.promise;
+        await run.acceptance.promise;
         return data;
       }
       this.accept(run, data.disposition);
@@ -195,31 +223,33 @@ class DelegatedHost {
         await this.detachUnused(copies);
         throw error instanceof NotTaken ? error : run.rejection;
       }
-      if (run.accepted && !run.terminal) {
-        this.finish("failed", message(error));
+      if (run.accepted) {
+        if (!run.terminal) this.finish("failed", run.assistantError || message(error));
         return { disposition: "pending" };
       }
-      if (run.stopRequested || this.stopRequested) await this.detachUnused(copies);
+      if (this.stopRequested) await this.detachUnused(copies);
       throw error;
     }
   }
 
   accept(run, disposition) {
     if (run.terminal) return;
-    run.accepted = true;
     if (disposition === "handled") {
+      run.accepted = true;
+      run.acceptance.resolve();
       this.finish("completed", null);
-    } else if (run.completionPending) {
-      this.queueFinish(run);
-    } else if (disposition === "pending") {
-      this.publishRunning(run);
-    } else this.updateProgress(run, "Working");
+      return;
+    }
+    this.acceptPending(run);
+    if (run.completionPending) this.queueFinish(run);
+    else if (run.accepted && !run.terminal) this.updateProgress(run);
   }
 
   acceptPending(run) {
     if (run.terminal || run.accepted || run.rejection) return;
     run.accepted = true;
     this.publishRunning(run);
+    run.acceptance.resolve();
     if (run.completionPending) this.queueFinish(run);
   }
 
@@ -242,9 +272,9 @@ class DelegatedHost {
     this.cx.spawn(async (cx) => {
       await cx.sleep(50);
       run.finishQueued = false;
-      if (this.closed || run.terminal || !run.accepted || !run.completionPending || run.stopRequested) return;
+      if (this.closed || run.terminal || !run.accepted || !run.completionPending || this.stopRequested) return;
       if (run.lastError) {
-        this.finish("failed", run.lastError);
+        this.finish("failed", run.assistantError || run.lastError);
         return;
       }
       const final = [...this.store.items].reverse().find((item) => item.kind === "assistant" && !item.streaming);
@@ -258,7 +288,6 @@ class DelegatedHost {
     run.terminal = true;
     if (status === "failed") this.onUpdate?.({ status, error: value ?? "The delegated agent failed" });
     else this.onUpdate?.({ status, result: value });
-    run.completion.resolve();
   }
 
   async detachUnused(paths) {
@@ -272,19 +301,17 @@ class DelegatedHost {
   async stop() {
     if (this.stopPromise) return this.stopPromise;
     this.stopRequested = true;
-    if (this.run) this.run.stopRequested = true;
     this.stopPromise = this.connection.req("abort", {}, { timeout: 30000 }).then((result) => {
       if (this.run && !this.run.terminal) {
         if (this.run.accepted) this.finish("stopped", null);
         else {
           this.run.terminal = true;
-          this.run.completion.resolve(); // The controller records Stopped after this ACK.
+          this.run.acceptance.resolve(); // The controller records Stopped after this ACK.
         }
       }
       return result;
     }).catch((error) => {
       this.stopRequested = false;
-      if (this.run) this.run.stopRequested = false;
       this.stopPromise = null;
       throw error;
     });
@@ -293,8 +320,9 @@ class DelegatedHost {
 
   connectionChanged() {
     const run = this.run;
-    if (!run || run.terminal || run.stopRequested) return;
-    if (this.connection.status === "stopped" && run.accepted) this.finish("stopped", null);
+    if (!run || run.terminal || this.stopRequested) return;
+    if (this.connection.status === "reconnecting" && !run.accepted) this.rejectSend(run, new Error("The delegated host disconnected before accepting the prompt"));
+    else if (this.connection.status === "stopped" && run.accepted) this.finish("stopped", null);
     else if (this.connection.status === "failed" && run.accepted) this.finish("failed", this.connection.error || "The delegated host failed");
     else if (this.connection.status === "stopped" || this.connection.status === "failed") {
       this.rejectSend(run, new Error(this.connection.error || "The delegated host stopped before accepting the prompt"));
@@ -323,7 +351,9 @@ export function delegationAdapter({ cx, cwd, parentTerminal }) {
 
   async function startHost({ id, provider, label, onUpdate }) {
     if (!validChatId(id)) throw new Error(`invalid delegated chat id: ${id}`);
+    await providerRegistryReady();
     if (!PROVIDERS.includes(provider)) throw new Error(`unknown delegated provider: ${provider}`);
+    const hostCwd = typeof cwd === "function" ? cwd() : cwd;
     const parent = await parentAddress();
     const cfg = await readConfig();
     const agent = cfg.agent(provider);
@@ -338,16 +368,16 @@ export function delegationAdapter({ cx, cwd, parentTerminal }) {
     ];
     const args = [
       "run", "--bg", "--json", "--keep", "--no-notify", "--parent", parent,
-      "--name", id, "--cwd", cwd,
+      "--name", id, "--cwd", hostCwd,
       ...labels.flatMap((label) => ["--label", label]),
       "--label", `herdr-chat.session-label=${label || provider}`,
       "--", ...hostArgv(cfg, cfg.host, Object.entries(env).map(([key, value]) => `${key}=${value}`)),
-      "serve", "--chat", id, "--cwd", cwd, "--state-dir", stateDir(), "--app-home", appHome(), "--provider", provider,
+      "serve", "--chat", id, "--cwd", hostCwd, "--state-dir", stateDir(), "--app-home", appHome(), "--provider", provider,
       ...(agent.command ? [`--${provider}`, agent.command] : []),
       ...(agent.args.length ? ["--", ...agent.args] : []),
     ];
     const started = await hc(args);
-    if (started.code !== 0) throw new Error(startError((started.stderr || started.stdout).trim(), cwd));
+    if (started.code !== 0) throw new Error(startError((started.stderr || started.stdout).trim(), hostCwd));
     let terminal;
     try { terminal = JSON.parse(started.stdout).address; } catch {}
     if (!terminal) throw new Error("hc run returned no delegated terminal address");
@@ -368,7 +398,7 @@ export function delegationAdapter({ cx, cwd, parentTerminal }) {
     let host;
     const connection = new Connection({
       chat: id,
-      cwd,
+      cwd: hostCwd,
       attachOnly: true,
       onRecord: (rec) => {
         host?.record(rec);

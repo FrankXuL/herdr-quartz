@@ -58,9 +58,8 @@ export function mentionItems(providers, files, query, currentProvider = null, la
     if (typeof provider !== "string" || !provider || seen.has(provider)) return null;
     seen.add(provider);
     const display = labelFor(provider);
-    const label = `New task · ${display}`;
     const relevance = Math.max(rank(provider, query), rank(display, query));
-    return relevance > 0 ? { item: { kind: "provider", provider, label, current: provider === currentProvider }, relevance, i } : null;
+    return relevance > 0 ? { item: { kind: "provider", provider, label: display, current: provider === currentProvider }, relevance, i } : null;
   }).filter(Boolean).sort((a, b) => b.relevance - a.relevance || a.i - b.i).map((x) => x.item);
   return [...targets, ...(files ?? [])];
 }
@@ -104,7 +103,7 @@ export function menuView(menu, t, o) {
         .when(Boolean(SOURCE[it.source]), (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child(SOURCE[it.source])));
     } else if (menu.kind === "mentions" && it?.kind === "provider") {
       row = row.child(icon("sparkles", 12).text_color(t.accent))
-        .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(it.label))
+        .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(`New task · ${it.label ?? it.provider}`))
         .when(it.current, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child("current provider")));
     } else {
       const slash = it.lastIndexOf("/");

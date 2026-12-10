@@ -5,7 +5,7 @@
 //   and so are info notifies (the toast says it);
 // - the last assistant row of a finished run carries the run's footer
 //   (model · time · tokens · cost), or a footer row follows the run;
-// - delegated runs appear by dispatch time without reordering host items;
+// - Delegation Runs appear by dispatch time without reordering host items;
 // - while Pi works (or waits on a dialog), an activity row comes last;
 // - an extension's notify repeated word for word (after a resume) shows once.
 // Pure: the view calls it on every render (O(items + runs), or O(items) without runs).
@@ -60,23 +60,25 @@ export function cardLive(card, children) {
   return kids.filter((k) => k.kind === "tool").slice(-1);
 }
 
-// Merge the host's primary stream and the controller's dispatch-ordered runs.
-// Same-time primary items stay ahead, even when their timestamps recur later
-// in the host stream.
+const finiteTs = (ts) => typeof ts === "number" && Number.isFinite(ts) ? ts : null;
+
+// Merge the host's primary stream and the controller's dispatch-ordered
+// Delegation Runs. Same-time primary items stay ahead, even when their
+// timestamps recur later in the host stream.
 function orderedEvents(items, runs) {
   const primary = items.filter((it) => !it.parent);
   const lastAt = new Map();
   for (let i = 0; i < primary.length; i++) {
-    const ts = primary[i].ts;
-    if (typeof ts === "number" && Number.isFinite(ts)) lastAt.set(ts, i);
+    const ts = finiteTs(primary[i].ts);
+    if (ts != null) lastAt.set(ts, i);
   }
   const events = [];
   let i = 0, j = 0;
   while (i < primary.length && j < runs.length) {
     const item = primary[i];
-    const itemTime = typeof item.ts === "number" && Number.isFinite(item.ts) ? item.ts : null;
+    const itemTime = finiteTs(item.ts);
     const run = runs[j];
-    const runTime = typeof run.ts === "number" && Number.isFinite(run.ts) ? run.ts : null;
+    const runTime = finiteTs(run.ts);
     if (itemTime == null || runTime == null) {
       events.push({ kind: "item", item });
       i++;
@@ -90,18 +92,14 @@ function orderedEvents(items, runs) {
         events.push({ kind: "delegation", run });
         j++;
       }
-    } else if (runTime === itemTime) {
-      events.push({ kind: "item", item });
-      i++;
     } else {
       events.push({ kind: "item", item });
       i++;
     }
     // Equal-time primary records can be non-adjacent in the host stream. Keep
-    // consuming primary items until its last occurrence before emitting runs.
-    while (j < runs.length && i > (lastAt.get(runs[j].ts) ?? -1)
-      && typeof runs[j].ts === "number" && Number.isFinite(runs[j].ts)
-      && itemTime != null && runs[j].ts === itemTime) {
+    // consuming primary items until its last occurrence before emitting Delegation Runs.
+    while (j < runs.length && itemTime != null && finiteTs(runs[j].ts) === itemTime
+      && i > (lastAt.get(itemTime) ?? -1)) {
       events.push({ kind: "delegation", run: runs[j++] });
     }
   }
@@ -111,7 +109,7 @@ function orderedEvents(items, runs) {
 }
 
 // state: ChatState. Returns rows: {id, kind: "item"|"group"|"delegation"|"footer"|"activity", ...},
-// with `rows.children` (childrenOf) for the agent cards. Delegation runs are
+// with `rows.children` (childrenOf) for the agent cards. Delegation Runs are
 // inserted by timestamp without reordering the host's primary item stream.
 export function buildRows(items, state, runs = []) {
   const rows = [];

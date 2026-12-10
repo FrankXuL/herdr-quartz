@@ -212,7 +212,7 @@ export default class HerdrChat extends View {
       this.delegation = new DelegationController({
         ...delegationAdapter({
           cx,
-          cwd: this.cwd ?? home(),
+          cwd: () => this.cwd ?? this.store.state.cwd ?? home(),
           parentTerminal: () => this.conn.hostTerminal()?.address ?? this.conn.started?.address ?? null,
         }),
         onChange: () => { this.debug.mark(); cx.notify(); },
@@ -963,7 +963,7 @@ export default class HerdrChat extends View {
       if (this.delegation) return this.sendDelegation(cx);
       // A child/peek view can never route a pill. Preserve its visible text as
       // an ordinary prompt if a stale or externally restored pill reaches it.
-      this.composer.removeDelegation();
+      this.composer.demoteDelegation();
     }
     const editing = this.editingQueued;
     if (mode === "auto" && editing?.lane === "followUp") mode = "followUp";
@@ -1019,22 +1019,31 @@ export default class HerdrChat extends View {
     this.composer.clear();
     this.timeline.toBottom();
     cx.spawn(async (cx) => {
+      let releasePrimary = false;
       try {
         await this.delegation.dispatch(payload);
-        // The child host has attached its own copies. Release copies owned by this chat after a
-        // successful hand-off; a pending attach still has its source path, so attachImage releases
-        // the returned copy when it sees that this composer no longer owns the chip.
-        for (const image of draft.images) {
-          if (!image.pending) this.req("detach_image", { path: image.path }).catch(() => {});
-        }
+        releasePrimary = true;
       } catch (e) {
-        // If the person has started another draft, keep both routes separate:
-        // a failed @provider pill must never be prepended to different work.
-        if (this.composer.hasDraft()) this.composer.addRecovery(draft, "failed");
-        else this.composer.restoreDraft(draft);
-        this.flash(`New task · ${draft.label ?? draft.provider}: ${message(e)}`, cx);
+        if (e?.name === "AbortError") {
+          // Stop during host startup means the task was not handed off. The primary copy can go
+          // once this in-flight draft lock is released; a pending attach releases its late copy.
+          releasePrimary = true;
+        } else {
+          // If the person has started another draft, keep both routes separate:
+          // a failed @provider pill must never be prepended to different work.
+          if (this.composer.hasDraft()) this.composer.addRecovery(draft, "failed");
+          else this.composer.restoreDraft(draft);
+          this.flash(`New task · ${draft.label ?? draft.provider}: ${message(e)}`, cx);
+        }
       } finally {
         this.composer.releaseDraft(pendingDraft);
+      }
+      // The child has its copies after success; a stop never sent them. Either way, release only
+      // ready primary copies no other current/saved draft still owns.
+      if (releasePrimary) {
+        for (const image of draft.images) {
+          if (!image.pending && !this.composer.ownsChip(image)) this.req("detach_image", { path: image.path }).catch(() => {});
+        }
       }
       this.debug.mark();
       cx.notify();
@@ -1049,6 +1058,19 @@ export default class HerdrChat extends View {
     if (this.composer.hasDraft()) this.composer.addRecovery(this.composer.draft(), "saved");
     this.composer.restoreDraft(draft);
     this.composer.focus();
+    this.debug.mark();
+    cx.notify();
+  }
+
+  // Dismissing recovery releases attached primary copies that no remaining composer owner uses.
+  // A pending attach has no primary copy yet; attachImage releases it when its callback arrives.
+  dismissDelegationRecovery(id, cx) {
+    const draft = this.composer.removeRecovery(id);
+    if (!draft) return;
+    for (const image of draft.images ?? []) {
+      if (image.pending || this.composer.ownsChip(image)) continue;
+      this.req("detach_image", { path: image.path }).catch(() => {});
+    }
     this.debug.mark();
     cx.notify();
   }
@@ -2680,6 +2702,7 @@ export default class HerdrChat extends View {
     const composer = Popup.new("composer-anchor", this.composer.view(t, {
       ...c, working, footer, action: (a, cx) => this.action(a, cx),
       restoreRecovery: (id, cx) => this.restoreDelegationRecovery(id, cx),
+      dismissRecovery: (id, cx) => this.dismissDelegationRecovery(id, cx),
     }))
       .anchor("bottom_left").w_full()
       .when(Boolean(menu), (e) => e.content(div().w(this.colW()).pb(8).child(menu)));

@@ -11,7 +11,7 @@ test("providers lists the installed providers", async () => {
   assert.deepEqual(await controller.providers(), ["claude", "codex"]);
 });
 
-test("dispatch starts a numbered run and sends only its prompt and images", async () => {
+test("dispatch creates numbered Delegation Runs and sends only their prompts and images", async () => {
   const started = [];
   const sent = [];
   let time = 100;
@@ -53,16 +53,18 @@ test("dispatch starts a numbered run and sends only its prompt and images", asyn
   assert.deepEqual(controller.runs.map(({ status }) => status), ["running", "running", "running"]);
 });
 
-test("dispatches run independently and resolve after the host accepts each prompt", async () => {
+test("Delegation Runs start independently and dispatch resolves after each prompt is accepted", async () => {
   const gates = { codex: deferred(), claude: deferred() };
   const acknowledgements = { codex: deferred(), claude: deferred() };
   const sendStarted = { codex: deferred(), claude: deferred() };
+  const updates = {};
   const started = [];
   const controller = new DelegationController({
     installedProviders: async () => ["codex", "claude"],
-    startHost: (session) => {
-      started.push(session.provider);
-      return gates[session.provider].promise;
+    startHost: ({ provider, onUpdate }) => {
+      started.push(provider);
+      updates[provider] = onUpdate;
+      return gates[provider].promise;
     },
   });
 
@@ -77,11 +79,13 @@ test("dispatches run independently and resolve after the host accepts each promp
   });
   await sendStarted.claude.promise;
   const claudeRun = controller.runs[1];
-  assert.equal(claudeRun.status, "starting", "a run stays starting until send is acknowledged");
+  assert.equal(claudeRun.status, "starting", "the Delegation Run stays starting until send is accepted");
   acknowledgements.claude.resolve();
   assert.strictEqual(await claudeDispatch, claudeRun);
   assert.equal(claudeRun.status, "running");
-  assert.equal(controller.runs[0].status, "starting", "the other provider can still be starting");
+  assert.equal(controller.runs[0].status, "starting", "the other Delegation Run can still be starting");
+  updates.claude({ status: "completed", result: "Second task done" });
+  assert.equal(claudeRun.status, "completed", "turn completion arrives after dispatch resolves");
 
   gates.codex.resolve({
     send: () => { sendStarted.codex.resolve(); return acknowledgements.codex.promise; },
@@ -89,10 +93,13 @@ test("dispatches run independently and resolve after the host accepts each promp
   });
   await sendStarted.codex.promise;
   acknowledgements.codex.resolve();
-  assert.equal((await codexDispatch).status, "running");
+  const codexRun = await codexDispatch;
+  assert.equal(codexRun.status, "running");
+  updates.codex({ status: "completed", result: "First task done" });
+  assert.equal(codexRun.status, "completed", "dispatch acceptance and turn completion are separate events");
 });
 
-test("progress and final results update a run, and terminal states ignore late events", async () => {
+test("progress and final results update a Delegation Run, and terminal states ignore late events", async () => {
   let update;
   const changes = [];
   const controller = new DelegationController({
@@ -117,7 +124,7 @@ test("progress and final results update a run, and terminal states ignore late e
   assert.deepEqual(changes, [["starting"], ["running"], ["running"], ["completed"]]);
 });
 
-test("an error update without an explicit status fails the run", async () => {
+test("an error update without an explicit status fails the Delegation Run", async () => {
   let update;
   const controller = new DelegationController({
     installedProviders: async () => ["codex"],
@@ -136,7 +143,7 @@ test("an error update without an explicit status fails the run", async () => {
   assert.equal(run.progress, null);
 });
 
-test("stop aborts only its run and preserves its terminal status against late updates", async () => {
+test("stop aborts only its Delegation Run and preserves its terminal status against late updates", async () => {
   const hosts = [];
   const controller = new DelegationController({
     installedProviders: async () => ["codex", "claude"],
@@ -167,7 +174,7 @@ test("stop aborts only its run and preserves its terminal status against late up
   assert.equal(hosts[1].stopped, 1, "stopping an already stopped run is idempotent");
 });
 
-test("stopping while a host starts prevents the prompt from being sent", async () => {
+test("stopping while a host starts marks the Delegation Run stopped before sending", async () => {
   const start = deferred();
   let sends = 0;
   let stops = 0;
@@ -193,7 +200,7 @@ test("stopping while a host starts prevents the prompt from being sent", async (
   assert.deepEqual({ sends, stops }, { sends: 0, stops: 1 });
 });
 
-test("a rejected host start or send rejects dispatch and records a failed run", async () => {
+test("a rejected host start or send rejects dispatch and records a failed Delegation Run", async () => {
   const startFailure = new DelegationController({
     installedProviders: async () => ["codex"],
     startHost: async () => { throw new Error("host unavailable"); },
@@ -217,12 +224,12 @@ test("a rejected host start or send rejects dispatch and records a failed run", 
   assert.equal(failedLinkCloses, 1, "a rejected send releases its client link");
 });
 
-test("close disconnects child clients without stopping their warm hosts", async () => {
+test("close disconnects active Delegation Run clients without stopping their warm hosts", async () => {
   const hosts = [];
   const controller = new DelegationController({
     installedProviders: async () => ["codex"],
     startHost: async () => {
-      const host = { closed: 0, stopped: 0, async send() {}, async stop() { this.stopped++; }, close() { this.closed++; } };
+      const host = { closed: 0, stopped: 0, async send() { return { disposition: "pending" }; }, async stop() { this.stopped++; }, close() { this.closed++; } };
       hosts.push(host);
       return host;
     },
@@ -239,7 +246,7 @@ test("close disconnects child clients without stopping their warm hosts", async 
   assert.deepEqual([first.status, second.status], ["running", "running"]);
 });
 
-test("terminal updates release the client only after the send acknowledgement", async () => {
+test("terminal updates for a Delegation Run release the client only after send acceptance settles", async () => {
   const acknowledgement = deferred();
   const sendStarted = deferred();
   let update;
@@ -269,7 +276,7 @@ test("terminal updates release the client only after the send acknowledgement", 
   assert.equal(closed, 1, "disposing after completion does not close the client twice");
 });
 
-test("closing rejects future dispatches and defers link close until in-flight send settles", async () => {
+test("controller close disconnects a Delegation Run client waiting for send acceptance and rejects future Delegation Runs", async () => {
   const acknowledgement = deferred();
   const sendStarted = deferred();
   let closed = 0;
@@ -281,25 +288,27 @@ test("closing rejects future dispatches and defers link close until in-flight se
       return {
         send: () => { sendStarted.resolve(); return acknowledgement.promise; },
         async stop() {},
-        close() { closed++; },
+        close() {
+          closed++;
+          acknowledgement.reject(new Error("client closed"));
+        },
       };
     },
   });
-  const dispatch = controller.dispatch({ provider: "codex", text: "Accepted later", images: [] });
+  const outcome = controller.dispatch({ provider: "codex", text: "Waiting for acceptance", images: [] })
+    .then((run) => ({ run }), (error) => ({ error }));
   await sendStarted.promise;
 
   controller.close();
-  assert.equal(closed, 0, "closing the chat does not interrupt a pending send acknowledgement");
+  assert.equal(closed, 1, "closing the view disconnects a client even if acceptance never arrives");
   await assert.rejects(controller.dispatch({ provider: "codex", text: "After close", images: [] }), /closed/);
   assert.equal(starts, 1);
-  acknowledgement.resolve();
-  const run = await dispatch;
-
-  assert.equal(run.status, "running");
-  assert.equal(closed, 1);
+  const finished = await outcome;
+  assert.equal(finished.error.message, "client closed");
+  assert.equal(controller.runs[0].status, "failed");
 });
 
-test("closing during host startup closes the arriving client without sending", async () => {
+test("controller close during startup closes the arriving Delegation Run client without sending", async () => {
   const start = deferred();
   let sends = 0;
   let closed = 0;
@@ -321,6 +330,26 @@ test("closing during host startup closes the arriving client without sending", a
   assert.match(finished.error.message, /closed/);
   assert.equal(controller.runs[0].status, "failed");
   assert.deepEqual({ sends, closed }, { sends: 0, closed: 1 });
+});
+
+test("stopping during host startup records stopped and rejects with AbortError if startup fails", async () => {
+  const start = deferred();
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    startHost: () => start.promise,
+  });
+  const outcome = controller.dispatch({ provider: "codex", text: "Cancel while starting", images: [] })
+    .then((run) => ({ run }), (error) => ({ error }));
+  const run = controller.runs[0];
+  const stopping = controller.stop(run.id);
+  start.reject(new Error("host startup interrupted"));
+
+  const stopped = await stopping;
+  const finished = await outcome;
+  assert.equal(stopped, true);
+  assert.equal(finished.error.name, "AbortError");
+  assert.equal(run.status, "stopped");
+  assert.equal(run.error, null, "a user cancellation during startup is not shown as a failed Delegation Run");
 });
 
 function deferred() {

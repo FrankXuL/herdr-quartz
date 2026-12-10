@@ -7,7 +7,7 @@ import { buildRows } from "../mods/chat/rows.js";
 const state = (phase = "idle") => ({ phase, dialog: null });
 const tool = (id, ts, extra = {}) => ({ id, kind: "tool", ts, title: id, status: "completed", ...extra });
 
-test("delegations sort by time, split work groups, and leave children and activity in place", () => {
+test("Delegation Runs sort by time, split work groups, and leave children and activity in place", () => {
   const owner = tool("owner", 19, { detail: { type: "agent" } });
   const child = tool("child", 21, { parent: "owner" });
   const rows = buildRows([
@@ -34,11 +34,11 @@ test("delegations sort by time, split work groups, and leave children and activi
   ]);
   assert.deepEqual(rows.find((row) => row.id === "g-t1").items.map((item) => item.id), ["t1", "owner"]);
   assert.deepEqual(rows.find((row) => row.id === "g-t2").items.map((item) => item.id), ["t2", "t3"],
-    "the primary item at the same millisecond stays before a delegation and can finish its work group");
+    "the primary item at the same millisecond stays before a Delegation Run and can finish its work group");
   assert.equal(rows.children.get("owner")[0], child, "nested run output remains attached to its agent card");
 });
 
-test("a delegation between turns does not steal the primary assistant footer", () => {
+test("a Delegation Run between turns does not steal the primary assistant footer", () => {
   const rows = buildRows([
     { id: "u1", kind: "user", ts: 1, text: "question" },
     { id: "a1", kind: "assistant", ts: 2, text: "answer", durationMs: 1500, usage: { output: 3 } },
@@ -56,7 +56,7 @@ test("a delegation between turns does not steal the primary assistant footer", (
   assert.equal(rows.some((row) => row.kind === "footer"), false);
 });
 
-test("timestamps insert delegations without reordering the host's primary item stream", () => {
+test("timestamps insert Delegation Runs without reordering the host's primary item stream", () => {
   const rows = buildRows([
     tool("late-primary", 100),
     tool("older-primary", 20),
@@ -67,7 +67,7 @@ test("timestamps insert delegations without reordering the host's primary item s
 
   assert.deepEqual(rows.map((row) => [row.kind, row.id]), [
     ["group", "g-late-primary"], ["delegation", "d1"], ["item", "unknown-time"],
-  ], "the late same-time primary item still precedes the delegation card");
+  ], "the late same-time primary item still precedes the Delegation Run card");
   const primary = rows.flatMap((row) => row.kind === "group" ? row.items.map((item) => item.id)
     : row.kind === "item" ? [row.item.id] : []);
   assert.deepEqual(primary, ["late-primary", "older-primary", "unknown-time"]);
@@ -131,7 +131,7 @@ function renderDelegation(row, context) {
   return cardsModule.row(row, context);
 }
 
-test("a running delegation card shows provider/progress and stops only its run", () => {
+test("a running Delegation Run card shows provider/progress and stops only its run", () => {
   const stopped = [];
   const cx = { stop_propagation() {} };
   const run = {
@@ -155,7 +155,7 @@ test("a running delegation card shows provider/progress and stops only its run",
   assert.deepEqual(stopped, [["run-a", cx]], "Stop targets the clicked run id");
 });
 
-test("delegation results and failures stay folded until their card is expanded", () => {
+test("Delegation Run results and failures stay folded until their card is expanded", () => {
   const toggled = [];
   const cx = { stop_propagation() {} };
   const theme = { border: "#ddd", surface: "#fff", muted: "#777", foreground: "#111", dim: "#999", working: "#0a0", hover: "#eee", ansi1: "#f00" };

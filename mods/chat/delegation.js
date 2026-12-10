@@ -9,6 +9,12 @@ function errorText(error) {
   return String(error);
 }
 
+function abortError(message) {
+  const error = new Error(message);
+  error.name = "AbortError";
+  return error;
+}
+
 function deferred() {
   let resolve;
   const promise = new Promise((res) => { resolve = res; });
@@ -42,19 +48,18 @@ export class DelegationController {
     this.runs.push(run);
     this.onChange(this.runs);
     const ready = deferred();
-    const entry = { run, host: null, ready, stopRequested: false, stopPromise: null, pendingOps: 1, dispatchPending: true, closed: false };
+    const entry = { run, host: null, hostStarted: false, ready, stopRequested: false, stopPromise: null, pendingOps: 1, dispatchPending: true, closed: false };
     this.entries.set(id, entry);
 
     try {
       const host = await this.startHost({ id, provider, label, onUpdate: (update) => this.#update(entry, update) });
+      entry.hostStarted = true;
       entry.host = host;
       ready.resolve();
       if (this.closed) throw new Error("Delegation controller is closed");
       if (entry.stopRequested) {
         await this.stopEntry(entry);
-        const error = new Error("Delegation stopped before sending");
-        error.name = "AbortError";
-        throw error;
+        throw abortError("Delegation stopped before sending");
       }
       await host.send({ text, images });
       this.#settleDispatch(entry);
@@ -66,6 +71,10 @@ export class DelegationController {
     } catch (error) {
       ready.resolve();
       this.#settleDispatch(entry);
+      if (entry.stopRequested && !entry.hostStarted) {
+        this.#update(entry, { status: "stopped" });
+        throw abortError("Delegation stopped while the host was starting");
+      }
       this.#update(entry, { status: "failed", error });
       throw error;
     }
@@ -104,8 +113,8 @@ export class DelegationController {
   }
 
   #maybeClose(entry) {
-    if (entry.closed || !entry.host || entry.pendingOps > 0) return;
-    if (!this.closed && !TERMINAL.has(entry.run.status)) return;
+    if (entry.closed || !entry.host) return;
+    if (!this.closed && (entry.pendingOps > 0 || !TERMINAL.has(entry.run.status))) return;
     entry.closed = true;
     const host = entry.host;
     entry.host = null;
@@ -118,7 +127,7 @@ export class DelegationController {
     entry.stopRequested = true;
     if (!entry.host) await entry.ready.promise;
     const host = entry.host;
-    if (!host) return false;
+    if (!host) return entry.run.status === "stopped";
     return this.stopEntry(entry);
   }
 

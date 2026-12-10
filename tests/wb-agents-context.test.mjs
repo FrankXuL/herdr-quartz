@@ -464,7 +464,7 @@ test("sub-agent rows use their terminal session label and keep existing name fal
       name: "codex-host-1",
       labels: {
         "herdr-chat.chat": "chat-1",
-        "herdr-chat.role": "delegated-host",
+        "herdr-chat.role": "subagent",
         "herdr-chat.provider": "codex",
         "herdr-chat.session-label": "codex #1",
       },
@@ -477,7 +477,7 @@ test("sub-agent rows use their terminal session label and keep existing name fal
       name: "codex-host-2",
       labels: {
         "herdr-chat.chat": "chat-2",
-        "herdr-chat.role": "delegated-host",
+        "herdr-chat.role": "subagent",
         "herdr-chat.provider": "codex",
         "herdr-chat.session-label": "codex #2",
       },
