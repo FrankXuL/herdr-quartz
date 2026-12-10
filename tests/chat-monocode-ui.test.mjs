@@ -463,8 +463,12 @@ test("settled expanded groups, agent cards, and tool details stay bounded with s
   }));
   const groupNodes = allNodes(groupEl);
   const groupScroller = groupNodes.find((node) => node._id === "grp-cards-g-done");
+  const groupWrapper = groupNodes.find((node) => node._children?.includes(groupScroller));
   assert.equal(groupScroller._props.max_h?.[0], 260, "settled expanded work group stays capped at 260 px");
   assert.ok("overflow_y_scrollbar" in groupScroller._props, "settled work group exposes a scrollbar");
+  assert.equal("on_scroll_wheel" in groupScroller._props, false, "scrollable container keeps GPUI native wheel path clear");
+  assert.ok("on_scroll_wheel" in groupWrapper._props, "parent wrapper catches boundary wheel pass-through");
+  assert.ok(groupScroller._children.every((child) => "flex_none" in child._props), "items inside bounded flex column cannot shrink");
   assert.deepEqual(groupScroller._props.track_scroll, [groupHandle]);
   assert.ok(groupNodes.some((node) => node._id === "grp-g-done-fade-top"));
 
@@ -481,11 +485,24 @@ test("settled expanded groups, agent cards, and tool details stay bounded with s
   }));
   const agentNodes = allNodes(agentEl);
   const stepsScroller = agentNodes.find((node) => node._id === `agent-steps-${agent.id}`);
+  const stepsWrapper = agentNodes.find((node) => node._children?.includes(stepsScroller));
   assert.equal(stepsScroller._props.max_h?.[0], 260, "settled expanded agent steps stay capped at 260 px");
   assert.ok("overflow_y_scrollbar" in stepsScroller._props);
+  assert.equal("on_scroll_wheel" in stepsScroller._props, false);
+  assert.ok("on_scroll_wheel" in stepsWrapper._props);
   assert.deepEqual(stepsScroller._props.track_scroll, [stepHandle]);
   assert.doesNotMatch(allText(stepsScroller), /Finished clean\./, "conclusion remains outside the bounded step scroller");
   assert.match(allText(agentEl), /Conclusion/);
+
+  const phaseEl = cards.row({ id: "ap-done", kind: "group", agentPhase: true, items: [agent] }, context({
+    groupScroll: () => stepHandle,
+  }));
+  const phaseNodes = allNodes(phaseEl);
+  const phaseScroller = phaseNodes.find((node) => node._id === "agent-phase-body-ap-done");
+  const phaseWrapper = phaseNodes.find((node) => node._children?.includes(phaseScroller));
+  assert.equal(phaseScroller._props.max_h?.[0], 260);
+  assert.equal("on_scroll_wheel" in phaseScroller._props, false);
+  assert.ok("on_scroll_wheel" in phaseWrapper._props);
 
   const detailItem = toolItem("bash-detail", { type: "bash", command: "cat log" }, { status: "done", output: "line\n".repeat(40) });
   const detailHandle = scrollHandle(0);
@@ -493,8 +510,12 @@ test("settled expanded groups, agent cards, and tool details stay bounded with s
     expanded: new Set([detailItem.id]),
     toolBodyScroll: () => detailHandle,
   }));
-  const detailBox = allNodes(detailEl).find((node) => node._id === `tool-body-${detailItem.id}`);
+  const detailNodes = allNodes(detailEl);
+  const detailBox = detailNodes.find((node) => node._id === `tool-body-${detailItem.id}`);
+  const detailWrapper = detailNodes.find((node) => node._children?.includes(detailBox));
   assert.equal(detailBox._props.max_h?.[0], 320, "expanded tool detail stays capped at 320 px");
   assert.ok("overflow_y_scrollbar" in detailBox._props);
+  assert.equal("on_scroll_wheel" in detailBox._props, false);
+  assert.ok("on_scroll_wheel" in detailWrapper._props);
   assert.deepEqual(detailBox._props.track_scroll, [detailHandle]);
 });

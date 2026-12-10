@@ -2841,8 +2841,12 @@ export default class HerdrChat extends View {
     if (!state) return null;
     state.count = count;
     if (state.active !== false) {
-      if (!state.follow && scrollAtBottom(state.handle)) state.follow = true;
+      const y = state.handle.offset()?.y ?? 0;
+      const atBottom = scrollAtBottom(state.handle);
+      if (state.follow && state.lastY != null && y < state.lastY - 1 && !atBottom) state.follow = false;
+      else if (!state.follow && atBottom) state.follow = true;
       if (state.follow && count) state.handle.scroll_to_item(count - 1);
+      state.lastY = y;
     }
     return state.handle;
   }
