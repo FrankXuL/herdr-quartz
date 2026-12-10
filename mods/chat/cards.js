@@ -13,7 +13,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { absTime, alpha, baseName, count, duration, fileChip, icon, money, plural, relTime, shortPath, skillsOf, spinner, thumbnail, typedText, unwrapHc, PROVIDER_NAMES, providerIcon } from "./util.js";
 import { blocks, copyButton, diffView, outputBox, prose, textDiff } from "./rich.js";
-import { cardLive, defaultOpen, groupCards, groupSummary } from "./rows.js";
+import { cardLive, defaultOpen, groupCards, groupSummary, latestAgentTool } from "./rows.js";
 import { SPACE } from "./space.js";
 
 const MAX_LINES = 400;
@@ -335,6 +335,7 @@ function toolBody(it, d, c) {
 // A work group: one summary row; open, its cards (6 px apart). The running
 // group shows its live card; a finished one is closed unless it failed.
 function group(r, c) {
+  if (r.agentPhase) return agentPhase(r, c);
   const t = c.t;
   const s = groupSummary(r.items);
   const open = c.groupOpen(r.id) ?? defaultOpen(r);
@@ -354,6 +355,12 @@ function group(r, c) {
     ? v_flex().id(`grp-cards-${r.id}`).flex_none().gap(SPACE.card).pt(SPACE.card).on_size_change((sz, cx) => c.groupMeasured(r.id, sz.height, cx))
       .children(shownMembers.map((m) => (m.kind === "thinking" ? thinking(m, c) : tool(m, c))))
     : null;
+  if (body && open && s.running) {
+    const handle = c.groupScroll?.(r.id, shownMembers.length) ?? null;
+    body = body.max_h(260).overflow_y_scroll()
+      .when(Boolean(handle), (e) => e.track_scroll(handle))
+      .on_scroll_wheel((event, cx) => c.groupWheel?.(r.id, event, cx));
+  }
   if (body && anim) {
     const h = anim.step === 0 ? (anim.target === "open" ? 0 : anim.h ?? 0) : anim.target === "open" ? anim.h ?? 0 : 0;
     body = div().id(`grp-body-${r.id}`).overflow_hidden().h(h).opacity(anim.target === "close" && anim.step === 1 ? 0 : 1)
@@ -362,6 +369,28 @@ function group(r, c) {
   return v_flex()
     .child(head)
     .children(body ? [body] : []);
+}
+
+// Active and failed agent cards stay outside a folded work group. The phase
+// stays visible; a long set of parallel agents scrolls in place.
+function agentPhase(r, c) {
+  const t = c.t;
+  const active = r.items.filter((it) => it.status === "running" || it.status === "pending").length;
+  const failed = r.items.some((it) => it.status === "error" || it.status === "declined");
+  const label = `${r.items.length} agent${r.items.length === 1 ? "" : "s"}`;
+  const head = h_flex().id(`agent-phase-${r.id}`).h(30).px(6).gap(7).items_center().text_size(12.5).text_color(t.muted)
+    .child(icon("bot", 13).text_color(t.dim))
+    .child(div().flex_none().font_medium().child("Agents"))
+    .child(div().flex_none().child(label))
+    .when(active > 0, (e) => e.child(div().flex_none().text_size(11.5).text_color(t.dim).child(`${active} working`)))
+    .when(failed, (e) => e.child(div().flex_none().text_size(11.5).text_color(t.ansi1).child("Needs attention")))
+    .child(statusIcon(failed ? "error" : active ? "running" : "done", t, 12));
+  const handle = active > 0 ? c.groupScroll?.(r.id, r.items.length) ?? null : null;
+  const body = v_flex().id(`agent-phase-body-${r.id}`).max_h(260).overflow_y_scroll().gap(SPACE.card).pt(SPACE.card)
+    .when(Boolean(handle), (e) => e.track_scroll(handle))
+    .on_scroll_wheel((event, cx) => c.groupWheel?.(r.id, event, cx))
+    .children(r.items.map((it) => tool(it, c)));
+  return v_flex().child(head).child(body);
 }
 
 const DELEGATION_STATUS = { starting: "Starting", running: "Working", completed: "Completed", stopped: "Stopped", failed: "Failed" };
@@ -459,28 +488,55 @@ function custom(it, c) {
       .child(div().text_size(13.5).child(prose(`cu-${it.id}`, it.text || " ", c.openLink))));
 }
 
+function waitingFor(it) {
+  let args = it.args;
+  if (typeof args === "string") {
+    try { args = JSON.parse(args); } catch { args = null; }
+  }
+  const targets = Array.isArray(args?.receiverThreadIds) ? args.receiverThreadIds
+    : Array.isArray(args?.agents) ? args.agents : [];
+  return targets.length ? `Waiting on ${targets.length} agent${targets.length === 1 ? "" : "s"}` : "Waiting on agents";
+}
+
 // A subagent (ToolDetail "agent"): its description, then the steps its run
 // produced (items with `parent` = this card), folded to "N steps" until opened.
 function agentCard(it, d, c) {
   const t = c.t;
   const kids = (c.children?.get(it.id) ?? []).filter((k) => k.kind !== "assistant" || k.text?.trim());
   const open = c.expanded.has(`kids:${it.id}`);
+  const active = it.status === "running" || it.status === "pending";
+  const latest = latestAgentTool(it, c.children);
   const live = open ? [] : cardLive(it, c.children);
-  const head = h_flex().id(`agent-${it.id}`).h(34).px(10).gap(8).items_center().cursor_pointer()
+  const latestMessage = [...kids].reverse().find((k) => k.kind === "assistant" && k.text?.trim());
+  const latestActivity = latest?.title || latest?.name || (live[0]?.kind === "thinking" ? "Thinking…"
+    : live[0]?.kind === "assistant" ? live[0].text ? "Writing…" : "Working…"
+      : active && d.agentType === "wait" ? waitingFor(it) : active ? "Working…"
+        : latestMessage ? latestMessage.text.replace(/\s+/g, " ").trim().slice(0, 80)
+          : it.status === "error" ? "Failed" : it.status === "declined" ? "Cancelled" : "No tool activity");
+  const elapsed = active ? (Number.isFinite(it.ts) ? Math.max(0, c.now - it.ts) : null) : it.durationMs;
+  const head = h_flex().id(`agent-${it.id}`).h(42).px(10).gap(8).items_center().cursor_pointer()
     .hover((s) => s.bg(t.hover)).on_click((_e, cx) => c.toggle(`kids:${it.id}`, cx))
     .child(icon("bot", 13).text_color(t.dim))
     .child(div().flex_none().text_size(12.5).text_color(t.muted).child("Agent"))
-    .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(d.description || it.title || it.name))
+    .child(v_flex().flex_1().min_w(0).gap(1)
+      .child(div().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(d.description || it.title || it.name))
+      .child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(latestActivity)))
     .when(Boolean(d.agentType), (e) => e.child(chip(d.agentType, t.muted, t)))
     .child(h_flex().flex_none().gap(4).items_center().text_size(11.5).text_color(t.dim)
       .child(plural(kids.length, "step")).child(icon(open ? "chevron-down" : "chevron-right", 11)))
-    .when(it.durationMs != null && it.durationMs >= 100, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(it.durationMs))))
+    .when(elapsed != null && elapsed >= 100, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(elapsed))))
     .child(statusIcon(it.status, t));
   let body = null;
   if (open && kids.length) {
-    body = v_flex().border_t_1().border_color(c.line).pl(12).pr(8).py(8).gap(6)
-      .children(kids.map((k) => (k.kind === "tool" ? tool(k, c) : k.kind === "thinking" ? thinking(k, c)
-        : k.kind === "assistant" ? div().px(2).text_size(13.5).line_height("20px").child(blocks(k, c)) : item(k, c))));
+    body = v_flex().id(`agent-steps-${it.id}`).border_t_1().border_color(c.line).pl(12).pr(8).py(8).gap(6);
+    if (active) {
+      const handle = c.agentStepsScroll?.(it.id, kids.length) ?? null;
+      body = body.max_h(260).overflow_y_scroll()
+        .when(Boolean(handle), (e) => e.track_scroll(handle))
+        .on_scroll_wheel((event, cx) => c.agentStepsWheel?.(it.id, event, cx));
+    }
+    body = body.children(kids.map((k) => (k.kind === "tool" ? tool(k, c) : k.kind === "thinking" ? thinking(k, c)
+      : k.kind === "assistant" ? div().px(2).text_size(13.5).line_height("20px").child(blocks(k, c)) : item(k, c))));
   } else if (live.length) {
     body = v_flex().border_t_1().border_color(c.line).px(10).py(6).gap(4).children(live.map((k) => liveRow(k, c)));
   }

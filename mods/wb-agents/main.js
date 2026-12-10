@@ -160,7 +160,9 @@ export default class Agents extends View {
 
   contextMeter(t, reading, id, indent) {
     const { percent, level, tooltip } = contextPresentation(reading);
-    if (percent == null) return null;
+    const rate = typeof reading?.rate === "number" && Number.isFinite(reading.rate) ? reading.rate : null;
+    const rateLabel = rate == null ? null : `${reading.rateEstimated === true ? "~" : ""}${Math.round(rate)}/s`;
+    if (percent == null && !rateLabel && reading?.streaming !== true) return null;
     const color = level === "high" ? t.blocked : level === "warn" ? t.working : t.dim;
     return h_flex()
       .id(id)
@@ -171,9 +173,11 @@ export default class Agents extends View {
       .gap(6)
       .items_center()
       .tooltip(tooltip)
-      .child(div().flex_1().min_w(0).h(3).rounded(2).overflow_hidden().bg(t.border)
-        .child(div().h_full().rounded(2).w(`${percent}%`).bg(color)))
-      .child(div().w(28).h(8).flex_none().text_right().text_size(9).text_color(color).child(`${Math.round(percent)}%`));
+      .when(percent != null, (el) => el.child(div().flex_1().min_w(0).h(3).rounded(2).overflow_hidden().bg(t.border)
+        .child(div().h_full().rounded(2).w(`${percent}%`).bg(color))))
+      .when(percent == null, (el) => el.child(div().flex_1().min_w(0)))
+      .child(div().w(rateLabel ? 42 : 28).h(8).flex_none().text_right().text_size(9).text_color(color)
+        .child(rateLabel ?? (percent == null ? "live" : `${Math.round(percent)}%`)));
   }
 
   // Stamps agents whose state changed. Done and idle count as one: looking at a

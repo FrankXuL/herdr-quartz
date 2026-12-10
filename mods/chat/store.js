@@ -5,7 +5,7 @@ import { typedText } from "./util.js";
 
 export const EMPTY_STATE = {
   phase: "starting", error: null, cwd: "", sessionFile: null, sessionName: null, agentVersion: null,
-  model: null, thinking: null, serviceTier: null, plan: null, usage: null, queue: { steering: [], followUp: [] }, dialog: null,
+  model: null, thinking: null, serviceTier: null, plan: null, usage: null, telemetry: null, queue: { steering: [], followUp: [] }, dialog: null,
   dialogsPending: 0, statuses: [], widgets: [], title: null, editorText: null, commands: [],
 };
 
@@ -51,7 +51,15 @@ export class Store {
     this.seq = rec.seq ?? this.seq;
     if (rec.state) {
       const next = { ...this.state };
-      for (const [k, v] of Object.entries(rec.state)) next[k] = v;
+      for (const [k, v] of Object.entries(rec.state)) {
+        if (k === "telemetry" && v && typeof v === "object" && !Array.isArray(v)) {
+          const previous = next.telemetry && typeof next.telemetry === "object" && !Array.isArray(next.telemetry)
+            ? next.telemetry
+            : {};
+          const newStream = v.streaming === true && previous.streaming !== true;
+          next.telemetry = { ...(newStream ? {} : previous), ...v };
+        } else next[k] = v;
+      }
       this.state = next;
     }
     if (this.held) {

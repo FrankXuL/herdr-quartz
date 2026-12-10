@@ -22,18 +22,38 @@ function freshChat(reading, now, maxAgeMs) {
   return at != null && now - at <= maxAgeMs;
 }
 
+function hasContextOrTelemetry(reading) {
+  return contextPercent(reading) != null
+    || number(reading?.rate) != null
+    || number(reading?.ttftMs) != null
+    || number(reading?.cacheHitPct) != null
+    || number(reading?.outputTokens) != null
+    || reading?.streaming === true;
+}
+
+function withLocalContext(reading, local) {
+  if (contextPercent(reading) != null || contextPercent(local) == null) return reading;
+  return {
+    ...local,
+    ...reading,
+    pct: local?.pct ?? reading?.pct,
+    used: local?.used ?? reading?.used,
+    window: local?.window ?? reading?.window,
+  };
+}
+
 /** The shared chat store wins by terminal address, then fresh chat ID, then local TUI read. */
 export function contextFor({ shared = {}, tui = {}, address, chatId, now = Date.now(), maxAgeMs = DEFAULT_MAX_AGE_MS } = {}) {
   const sharedStore = object(shared) ?? {};
   const tuiStore = object(tui) ?? {};
+  const local = object(tuiStore[address]);
   const byAddress = object(sharedStore[address]);
-  if (byAddress && freshChat(byAddress, now, maxAgeMs) && contextPercent(byAddress) != null) return byAddress;
+  if (byAddress && freshChat(byAddress, now, maxAgeMs) && hasContextOrTelemetry(byAddress)) return withLocalContext(byAddress, local);
 
   const byChat = chatId ? object(sharedStore[`chat:${chatId}`]) : null;
-  if (byChat && freshChat(byChat, now, maxAgeMs) && contextPercent(byChat) != null) return byChat;
+  if (byChat && freshChat(byChat, now, maxAgeMs) && hasContextOrTelemetry(byChat)) return withLocalContext(byChat, local);
 
-  const local = object(tuiStore[address]);
-  return contextPercent(local) != null ? local : null;
+  return hasContextOrTelemetry(local) ? local : null;
 }
 
 /** Return the unrounded, clamped context percentage, deriving it from token counts when needed. */
@@ -66,13 +86,25 @@ export function contextPresentation(reading) {
   const used = number(reading?.used);
   const window = number(reading?.window);
   const rounded = percent == null ? null : Math.round(percent);
+  const rate = number(reading?.rate);
+  const ttftMs = number(reading?.ttftMs);
+  const cacheHitPct = number(reading?.cacheHitPct);
+  const outputTokens = number(reading?.outputTokens);
   const tokens = used != null
     ? `${formatTokens(used)}${window != null ? ` / ${formatTokens(window)}` : ""} tokens`
     : window != null ? `${formatTokens(window)} token window` : null;
+  const rateLabel = rate == null ? null : `${reading?.rateEstimated === true ? "~" : ""}${Math.round(rate)} tok/s`;
+  const ttft = ttftMs == null || ttftMs < 0 ? null : `TTFT ${Math.round(ttftMs)} ms`;
   const tooltip = [
     rounded == null ? null : `Context ${rounded}% used`,
     tokens,
     rounded == null ? null : `${100 - rounded}% left`,
+    rateLabel,
+    ttft,
+    cacheHitPct == null ? null : `Cache ${Math.round(cacheHitPct)}%`,
+    outputTokens == null ? null : `Output ${formatTokens(outputTokens)} tokens`,
+    reading?.streaming === true ? "Streaming" : null,
+    percent != null && percent >= 85 ? "High context (85%+): use /compact to free space" : null,
   ].filter(Boolean).join(" · ");
   return { percent, level, tooltip };
 }

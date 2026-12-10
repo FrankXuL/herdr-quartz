@@ -756,8 +756,16 @@ export class AcpAdapter {
     if (kind === "usage_update") {
       const used = finite(update.used);
       const size = finite(update.size);
-      if (used !== undefined) this.contextUsed = used;
-      if (size !== undefined && size > 0) this.contextWindow = size;
+      let changed = false;
+      if (used !== undefined && used !== this.contextUsed) {
+        this.contextUsed = used;
+        changed = true;
+      }
+      if (size !== undefined && size > 0 && size !== this.contextWindow) {
+        this.contextWindow = size;
+        changed = true;
+      }
+      if (changed) this.emit({ type: "usage_update" });
       return;
     }
     if (kind === "config_option_update") {

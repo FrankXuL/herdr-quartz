@@ -27,7 +27,7 @@
 
 import { View, div } from "gpui-kit";
 import { fps_monitor } from "gpui-fps";
-import { v_flex, h_flex, Popup, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, Popup, InputState, Input, ScrollHandle } from "gpui-base";
 import { agents, appHome, closeOverlay, focused, hc, home, nextCommand, notify, openOverlay, panes, props, run, settings, setShared, shared, spaces, terminals, theme, updates, window as appWindow } from "herdr";
 import { modPanes, readDoc } from "./place.js";
 import { getDoc, hideHost, locate } from "./hostpane.js";
@@ -64,6 +64,13 @@ const APP_READ_AFTER_ECHO = 380; // ms from seeing a label echo to just before t
 let VIEWS = 0;
 
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
+
+function scrollAtBottom(handle) {
+  const offset = handle.offset();
+  const content = handle.content_size();
+  const viewport = handle.viewport_size();
+  return offset.y + viewport.height >= content.height - 1;
+}
 
 // A model provider's name for the model picker's scope tabs: its id with the dashes
 // out. The agent names its providers (two Claude Code logins are two providers, so an
@@ -158,6 +165,8 @@ export default class HerdrChat extends View {
     this.groups = new Map(); // work group id → open (the person's choice)
     this.groupAnims = new Map(); // work group id → {target, step, h} while it slides
     this.groupH = new Map(); // work group id → its cards' natural height (layout px)
+    this.groupScrolls = new Map(); // work-group/agent-phase id → {handle, follow, count}
+    this.agentStepsScrolls = new Map(); // agent item id → {handle, follow, count}
     this.codeViews = new Map();
     this.codeSel = new Map(); // code block key → its CodeView (codeview.js registers itself): the E2E's chat.codesel // "<item>:<block>" → {entity, props}: finished code blocks (codeview.js)
     this.uid = `v${++VIEWS}`;
@@ -907,7 +916,7 @@ export default class HerdrChat extends View {
 
   publishContext() {
     const s = this.store.state;
-    this.contextPublisher?.publish({ usage: s.usage, model: s.model, terminalAddress: this.contextHostAddress ?? null });
+    this.contextPublisher?.publish({ usage: s.usage, model: s.model, terminalAddress: this.contextHostAddress ?? null, telemetry: s.telemetry });
   }
 
   // ---- ops ------------------------------------------------------------------------
@@ -2549,16 +2558,81 @@ export default class HerdrChat extends View {
     if (s.dialog) return { text: "Waiting for you", waiting: true, since: null };
     if (s.phase === "compacting") return { text: "Compacting…", since: null };
     if (s.phase !== "working") return null;
+    const collab = [...(s.statuses ?? [])].reverse().find((status) => status.key.startsWith("codex-collab:"));
+    const collabText = collab?.spans.map((span) => span.text ?? "").join("").trim();
+    if (collabText) return { text: collabText, since: null };
     const items = this.store.items;
     for (let i = items.length - 1; i >= 0 && i >= items.length - 40; i--) {
       const it = items[i];
-      if (it.kind === "tool" && (it.status === "running" || it.status === "pending")) return { text: `Running ${it.name}`, since: it.ts };
+      if (it.kind === "tool" && (it.status === "running" || it.status === "pending")) {
+        if (it.detail?.type === "agent") {
+          if (it.detail.agentType === "wait") {
+            let args = it.args;
+            if (typeof args === "string") {
+              try { args = JSON.parse(args); } catch { args = null; }
+            }
+            const targets = Array.isArray(args?.receiverThreadIds) ? args.receiverThreadIds
+              : Array.isArray(args?.agents) ? args.agents : [];
+            const n = targets.length;
+            return { text: n ? `Waiting on ${n} agent${n === 1 ? "" : "s"}` : "Waiting on agents", since: it.ts };
+          }
+          const labels = {
+            spawnAgent: "Starting agent", sendInput: "Messaging agent", sendMessage: "Messaging agent",
+            followupTask: "Following up with agent", resumeAgent: "Resuming agent", closeAgent: "Closing agent",
+            interruptAgent: "Interrupting agent", listAgents: "Checking agents",
+          };
+          return { text: labels[it.detail.agentType] ?? "Working with agents", since: it.ts };
+        }
+        return { text: `Running ${it.name}`, since: it.ts };
+      }
       // Its row counts the seconds, or the live row of the folded card it's in (rows.js liveSteps).
       if (it.kind === "thinking" && it.streaming) return { text: "Working", since: null };
       if (it.kind === "assistant" && it.streaming) return { text: it.text ? "Writing" : "Working", since: null };
       if (it.kind === "user") break;
     }
     return { text: "Working", since: null };
+  }
+
+  trackedScroll(map, id, count) {
+    let state = map.get(id);
+    if (!state) {
+      state = { handle: ScrollHandle.new(), follow: true, count: 0 };
+      map.set(id, state);
+    }
+    state.count = count;
+    if (!state.follow && scrollAtBottom(state.handle)) state.follow = true;
+    if (state.follow && count) state.handle.scroll_to_item(count - 1);
+    return state.handle;
+  }
+
+  scrollWheel(map, id, event) {
+    const state = map.get(id);
+    if (!state) return;
+    if (event?.delta?.y > 0) state.follow = false;
+    else if (event?.delta?.y < 0) state.follow = scrollAtBottom(state.handle);
+  }
+
+  pruneScrolls(map, keep) {
+    for (const [id, state] of map) {
+      if (keep.has(id)) continue;
+      state.handle.release();
+      map.delete(id);
+    }
+  }
+
+  pruneAgentScrolls(rows) {
+    const groups = new Set();
+    for (const row of rows) {
+      if (row.kind !== "group") continue;
+      const active = row.items.some((it) => it.kind === "thinking" ? it.streaming
+        : it.kind === "tool" && (it.status === "running" || it.status === "pending"));
+      const open = row.agentPhase || (this.groups.get(row.id) ?? defaultOpen(row));
+      if (active && open) groups.add(row.id);
+    }
+    const steps = new Set(this.store.items.filter((it) => it.kind === "tool" && it.detail?.type === "agent"
+      && (it.status === "running" || it.status === "pending") && this.expanded.has(`kids:${it.id}`)).map((it) => it.id));
+    this.pruneScrolls(this.groupScrolls, groups);
+    this.pruneScrolls(this.agentStepsScrolls, steps);
   }
 
   // The one column everything shares: centered, with a quiet gutter for its width handles.
@@ -2661,6 +2735,10 @@ export default class HerdrChat extends View {
       stopDelegation: (id, cx) => this.stopDelegation(id, cx),
       closeDelegation: (id, cx) => this.closeDelegation(id, cx),
       groupAnim: (id) => this.groupAnims.get(id) ?? null, groupMeasured: (id, h, cx) => this.groupMeasured(id, h, cx),
+      groupScroll: (id, count) => this.trackedScroll(this.groupScrolls, id, count),
+      groupWheel: (id, event, cx) => this.scrollWheel(this.groupScrolls, id, event),
+      agentStepsScroll: (id, count) => this.trackedScroll(this.agentStepsScrolls, id, count),
+      agentStepsWheel: (id, event, cx) => this.scrollWheel(this.agentStepsScrolls, id, event),
       modelName: (m) => this.modelName(m), showCost: this.caps()?.cost !== false,
       children: this.children, color: (fg) => (fg?.startsWith("#") ? fg : theme()[fg] ?? null),
     };
@@ -2700,6 +2778,7 @@ export default class HerdrChat extends View {
     const t = theme();
     const s = this.store.state;
     const rows = (this.rows = this.chatRows());
+    this.pruneAgentScrolls(rows);
     if (this.chatFind.open) this.refreshChatFind(rows, cx);
     this.children = rows.children;
     const c = this.ctx(t);
