@@ -1,16 +1,17 @@
-import { View, div, svg } from "gpui-kit";
-import { h_flex, v_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { appHome, closeOverlay, exec, focused, openOverlay, panes, props, readTextFile, run, spaces, theme, checking } from "herdr";
+import { div, svg } from "gpui-kit";
+import { h_flex, v_flex, ScrollHandle } from "gpui-base";
+import { appHome, closeOverlay, exec, focused, openOverlay, panes, props, readTextFile, run, spaces, checking } from "herdr";
 
 const LIMIT = 100;
 const DEBOUNCE_MS = 180;
-const cliPath = () => `${appHome().replace(/\/+$/, "")}/mods/wb-omnisearch/omnisearch-cli.mjs`;
+const cliPath = () => `${appHome().replace(/\/+$/, "")}/mods/wb-search/omnisearch-cli.mjs`;
 const stateCliPath = () => `${appHome().replace(/\/+$/, "")}/mods/wb-session-restore/state-cli.mjs`;
 const sessionKey = (session) => `${session?.provider ?? ""}:${session?.sessionId ?? session?.id ?? session?.sessionRef ?? ""}`;
 const itemText = (value, max = 160) => {
   const text = String(value ?? "").replace(/\s+/g, " ").trim();
   return text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text;
 };
+
 function markedParts(value) {
   const source = String(value ?? "").replace(/\s+/g, " ").trim();
   const parts = [];
@@ -24,11 +25,13 @@ function markedParts(value) {
   if (at < source.length) parts.push({ text: source.slice(at), highlighted });
   return parts;
 }
+
 const unmarkedText = (value) => markedParts(value).map((part) => part.text).join("");
 const previewText = (value, max = 3200) => {
   const text = String(value ?? "").replace(/\r\n?/g, "\n");
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 };
+
 const parseObject = (value) => {
   try {
     const parsed = JSON.parse(value ?? "{}");
@@ -44,7 +47,7 @@ async function runtimeNode() {
   return typeof config.node === "string" && config.node.trim() ? config.node : "node";
 }
 
-async function runOmni(node, operation, args = []) {
+async function runSearch(node, operation, args = []) {
   return exec(node, [cliPath(), operation, ...args.map(String)]);
 }
 
@@ -89,6 +92,11 @@ function activeSpace() {
 
 function currentFolder(space) {
   return space?.folder ?? null;
+}
+
+function closeCurrentOverlay() {
+  const overlay = props()?.overlay;
+  if (overlay) closeOverlay(overlay);
 }
 
 function focusLive(item) {
@@ -136,11 +144,6 @@ function focusLive(item) {
   else run("terminal.peek", { terminal: item.addr });
 }
 
-function closeCurrentOverlay() {
-  const overlay = props()?.overlay;
-  if (overlay) closeOverlay(overlay);
-}
-
 function chooseExactMatch(rows) {
   const terminal = focused()?.terminal;
   if (terminal) {
@@ -159,15 +162,16 @@ function focusError(error) {
   return String(error?.message ?? error);
 }
 
-export default class OmniSearch extends View {
-  init(_props, cx) {
+export class SessionsController {
+  constructor() {
     this.query = "";
+    this.mode = "live";
+    this.active = false;
     this.live = [];
     this.archived = [];
     this.selection = null;
-    this.mode = "live";
     this.preview = [];
-    this.previewStatus = null;
+    this.previewStatus = "选择会话查看预览";
     this.liveStatus = "正在加载…";
     this.archiveStatus = "正在加载…";
     this.footerError = null;
@@ -182,23 +186,69 @@ export default class OmniSearch extends View {
     this.liveScroll = ScrollHandle.new();
     this.archiveScroll = ScrollHandle.new();
     this.previewScroll = ScrollHandle.new();
-    this.focusHandle = cx.focus_handle();
-    this.input = InputState.new({ placeholder: "搜索活动会话和历史会话…" });
-    this.input.on("change", (_event, cx) => {
-      this.query = this.input.value();
-      this.scheduleSearch(cx);
-    });
-    this.input.on("submit", (event, cx) => this.activateSelected(cx, Boolean(event?.shift)));
-    this.input.focus();
-    if (!checking()) {
-      cx.timer.after(150, () => this.input.focus());
-      this.requestSearch(cx);
-    }
+  }
+
+  enter(query, cx, mode = "live") {
+    const nextMode = mode === "archive" ? "archive" : "live";
+    const nextQuery = String(query ?? "");
+    const changed = !this.active || this.mode !== nextMode || this.query !== nextQuery;
+    if (checking()) return;
+    this.active = true;
+    this.mode = nextMode;
+    this.query = nextQuery;
+    if (!changed) return;
+    this.requestSearch(cx);
+  }
+
+  update(query, cx, mode = this.mode) {
+    const nextMode = mode === "archive" ? "archive" : "live";
+    const nextQuery = String(query ?? "");
+    if (!this.active) return this.enter(nextQuery, cx, nextMode);
+    const modeChanged = nextMode !== this.mode;
+    const queryChanged = nextQuery !== this.query;
+    if (!modeChanged && !queryChanged) return;
+    if (checking()) return;
+    this.mode = nextMode;
+    this.query = nextQuery;
+    if (modeChanged) this.requestSearch(cx);
+    else this.scheduleSearch(cx);
+  }
+
+  leave() {
+    this.active = false;
+    this.searchToken++;
+    this.debounceToken++;
+    this.previewToken++;
+    this.selectionToken++;
+    this.actionToken++;
+    this.selection = null;
+    this.preview = [];
+    this.previewStatus = "选择会话查看预览";
+    this.liveActivationKey = null;
+    this.footerError = null;
+    this.sourceError = null;
   }
 
   requestSearch(cx) {
     const token = ++this.searchToken;
     this.debounceToken++;
+    this.previewToken++;
+    this.selectionToken++;
+    this.actionToken++;
+    this.selection = null;
+    this.preview = [];
+    this.previewStatus = "选择会话查看预览";
+    this.liveActivationKey = null;
+    this.footerError = null;
+    this.sourceError = null;
+    this.previewScroll = ScrollHandle.new();
+    if (this.mode === "live") {
+      this.live = [];
+      this.liveStatus = "正在搜索活动会话…";
+    } else {
+      this.archived = [];
+      this.archiveStatus = "正在搜索历史会话…";
+    }
     this.loadQuery(cx, token, this.mode, this.query.trim());
   }
 
@@ -224,7 +274,7 @@ export default class OmniSearch extends View {
     this.previewScroll = ScrollHandle.new();
     cx.notify();
     cx.timer.after(DEBOUNCE_MS, () => {
-      if (this.debounceToken === debounce) this.loadQuery(cx, token, this.mode, this.query.trim());
+      if (this.active && this.debounceToken === debounce) this.loadQuery(cx, token, this.mode, this.query.trim());
     });
   }
 
@@ -244,8 +294,8 @@ export default class OmniSearch extends View {
             ...(typeof focused()?.terminal === "string" && focused().terminal ? ["--exclude", focused().terminal] : []),
           ]
           : [...(query ? ["--query", query] : []), "--limit", String(LIMIT)];
-        const result = await runOmni(node, mode === "live" ? "live" : "sessions", args);
-        if (this.searchToken !== token || this.mode !== mode) return;
+        const result = await runSearch(node, mode === "live" ? "live" : "sessions", args);
+        if (!this.active || this.searchToken !== token || this.mode !== mode) return;
         const rows = cliArray(result, mode === "live" ? "Live search" : "History search");
         if (mode === "live") {
           const focusedPane = focused()?.pane;
@@ -258,10 +308,10 @@ export default class OmniSearch extends View {
         this.sourceError = null;
         this.footerError = this.sourceError;
         const first = mode === "live" ? this.live[0] : this.archived[0];
-        if (first) this.select(mode === "live" ? "live" : "archive", first, cx);
+        if (first) this.select(mode, first, cx);
         else cx.notify();
       } catch (error) {
-        if (this.searchToken !== token || this.mode !== mode) return;
+        if (!this.active || this.searchToken !== token || this.mode !== mode) return;
         if (mode === "live") this.liveStatus = "无法加载活动会话";
         else this.archiveStatus = "无法加载历史会话";
         this.sourceError = focusError(error);
@@ -272,16 +322,17 @@ export default class OmniSearch extends View {
   }
 
   select(kind, item, cx) {
-    if (!item) return;
-    const key = kind === "live" ? item.addr : sessionKey(item);
-    this.mode = kind === "live" ? "live" : "archive";
-    this.selection = { kind, key };
+    if (!this.active || !item) return;
+    const mode = kind === "live" ? "live" : "archive";
+    const key = mode === "live" ? item.addr : sessionKey(item);
+    this.mode = mode;
+    this.selection = { kind: mode, key };
     this.liveActivationKey = null;
     this.selectionToken++;
     this.actionToken++;
     const token = ++this.previewToken;
     this.previewScroll = ScrollHandle.new();
-    if (kind === "live") {
+    if (mode === "live") {
       const text = item.output || item.snippet || "";
       this.preview = text ? [{ role: "live", text }] : [];
       this.previewStatus = text ? null : "当前会话没有可预览的输出";
@@ -296,13 +347,13 @@ export default class OmniSearch extends View {
       try {
         if (typeof item.sessionRef !== "string" || !item.sessionRef) throw new Error("历史会话没有可读取的引用");
         const node = await runtimeNode();
-        const result = await runOmni(node, "preview", ["--provider", item.provider, "--ref", item.sessionRef]);
-        if (this.previewToken !== token) return;
+        const result = await runSearch(node, "preview", ["--provider", item.provider, "--ref", item.sessionRef]);
+        if (!this.active || this.previewToken !== token) return;
         const turns = cliArray(result, "History preview");
         this.preview = turns;
         this.previewStatus = turns.length ? null : "没有可预览的文本";
       } catch (error) {
-        if (this.previewToken !== token) return;
+        if (!this.active || this.previewToken !== token) return;
         this.previewStatus = "无法加载历史预览";
         this.footerError = focusError(error);
       }
@@ -310,64 +361,24 @@ export default class OmniSearch extends View {
     });
   }
 
-  selectedItem() {
+  selectedItem(mode = this.mode) {
     if (!this.selection) return null;
-    return this.selection.kind === "live"
+    const kind = mode === "archive" ? "archive" : "live";
+    if (this.selection.kind !== kind) return null;
+    return kind === "live"
       ? this.live.find((item) => item?.addr === this.selection.key) ?? null
       : this.archived.find((item) => sessionKey(item) === this.selection.key) ?? null;
   }
 
   move(delta, cx) {
+    if (!this.active) return;
     const items = this.mode === "live" ? this.live : this.archived;
     if (!items.length) return;
-    const kind = this.mode === "live" ? "live" : "archive";
+    const kind = this.mode;
     const current = items.findIndex((item) => this.selection?.key === (kind === "live" ? item?.addr : sessionKey(item)));
     const next = Math.max(0, Math.min(items.length - 1, (current < 0 ? 0 : current) + delta));
     this.select(kind, items[next], cx);
-    (this.mode === "live" ? this.liveScroll : this.archiveScroll).scroll_to_item(next);
-  }
-
-  switchMode(mode, cx) {
-    if (mode !== "live" && mode !== "archive" || this.mode === mode) return;
-    this.mode = mode;
-    this.selection = null;
-    this.preview = [];
-    this.previewStatus = "选择会话查看预览";
-    if (mode === "live") {
-      this.live = [];
-      this.liveStatus = "正在搜索活动会话…";
-    } else {
-      this.archived = [];
-      this.archiveStatus = "正在搜索历史会话…";
-    }
-    this.footerError = null;
-    this.sourceError = null;
-    this.previewToken++;
-    this.selectionToken++;
-    this.actionToken++;
-    this.requestSearch(cx);
-    cx.notify();
-  }
-
-  switchModeFromKeyboard(cx) {
-    this.switchMode(this.mode === "live" ? "archive" : "live", cx);
-  }
-
-  keyDown(event, cx) {
-    if (event.key === "escape") this.dismiss();
-    else if (event.key === "down") this.move(1, cx);
-    else if (event.key === "up") this.move(-1, cx);
-    else if (event.key === "tab" || event.key === "Tab") this.switchModeFromKeyboard(cx);
-    else if (event.key === "enter") this.activateSelected(cx, Boolean(event.modifiers?.shift));
-    else return;
-    cx.stop_propagation();
-    cx.notify();
-  }
-
-  dismiss() {
-    this.actionToken++;
-    const overlay = props()?.overlay;
-    if (overlay) closeOverlay(overlay);
+    (kind === "live" ? this.liveScroll : this.archiveScroll).scroll_to_item(next);
   }
 
   async activeMatch(session) {
@@ -380,13 +391,13 @@ export default class OmniSearch extends View {
     const args = ["--provider", provider];
     if (sessionId) args.push("--session-id", sessionId);
     if (sessionRef) args.push("--ref", sessionRef);
-    const result = await runOmni(await runtimeNode(), "live", args);
+    const result = await runSearch(await runtimeNode(), "live", args);
     return cliArray(result, "Live session lookup");
   }
 
   async restoreArchive(session, terminal, cx, token, selectionToken, searchToken) {
     const matches = await this.activeMatch(session);
-    if (this.actionToken !== token || this.selectionToken !== selectionToken || this.searchToken !== searchToken) return;
+    if (!this.active || this.actionToken !== token || this.selectionToken !== selectionToken || this.searchToken !== searchToken) return;
     const active = chooseExactMatch(matches);
     if (active) {
       focusLive(active);
@@ -423,14 +434,14 @@ export default class OmniSearch extends View {
       ...(typeof prefs.command === "string" && prefs.command ? { command: prefs.command } : {}),
     };
     const action = await stateCommand(pane, options);
-    if (this.actionToken !== token || this.selectionToken !== selectionToken || this.searchToken !== searchToken) return;
+    if (!this.active || this.actionToken !== token || this.selectionToken !== selectionToken || this.searchToken !== searchToken) return;
     run(action.kind, action.args);
     this.dismiss();
     cx.notify();
   }
 
-  activateSelected(cx, terminal) {
-    if (this.actionBusy) return;
+  activate(cx, terminal = false) {
+    if (!this.active || this.actionBusy) return;
     const selected = this.selectedItem();
     if (!selected) return;
     if (this.selection.kind === "live") {
@@ -454,7 +465,7 @@ export default class OmniSearch extends View {
       try {
         await this.restoreArchive(selected, terminal, cx, token, selectionToken, searchToken);
       } catch (error) {
-        if (this.actionToken === token && this.selectionToken === selectionToken && this.searchToken === searchToken) {
+        if (this.active && this.actionToken === token && this.selectionToken === selectionToken && this.searchToken === searchToken) {
           this.footerError = focusError(error);
         }
       } finally {
@@ -462,6 +473,12 @@ export default class OmniSearch extends View {
         cx.notify();
       }
     });
+  }
+
+  dismiss() {
+    this.actionToken++;
+    const overlay = props()?.overlay;
+    if (overlay) closeOverlay(overlay);
   }
 
   row(kind, item, index, t) {
@@ -475,7 +492,7 @@ export default class OmniSearch extends View {
           .text_color(t.dim).child(part.text)))
       : div().w_full().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(itemText(detail, 160));
     const safeKey = `${index}-${String(key).replace(/[^A-Za-z0-9_-]/g, "-")}`;
-    return h_flex().id(`omni-${kind}-${safeKey}`).w_full().h(48).flex_none().min_w(0).px(9).gap(8).items_center().rounded(9).cursor_pointer()
+    return h_flex().id(`wb-search-${kind}-${safeKey}`).w_full().h(48).flex_none().min_w(0).px(9).gap(8).items_center().rounded(9).cursor_pointer()
       .when(active, (e) => e.bg(t.selected))
       .when(!active, (e) => e.hover((s) => s.bg(t.hover)))
       .on_click((_event, cx) => this.select(kind, item, cx))
@@ -485,84 +502,63 @@ export default class OmniSearch extends View {
         .child(detailLine));
   }
 
-  modeButton(mode, label, count, t) {
-    const active = this.mode === mode;
-    return h_flex().id(`omni-mode-${mode}`).h(25).px(9).gap(5).flex_none().items_center().rounded_full().cursor_pointer()
-      .bg(active ? t.selected : t.chrome).text_color(active ? t.foreground : t.muted)
-      .hover((e) => e.bg(t.hover).text_color(t.foreground))
-      .on_click((_event, cx) => this.switchMode(mode, cx))
-      .child(div().text_size(10.5).child(label))
-      .child(div().text_size(10).text_color(active ? t.foreground : t.dim).child(String(count)));
-  }
-
   columnView(kind, title, items, status, scroll, t) {
-    return v_flex().id("omni-results-column").flex_1().min_w(0).min_h(0).gap(5)
+    return v_flex().id("wb-search-session-results-column").flex_1().min_w(0).min_h(0).gap(5)
       .child(h_flex().h(22).flex_none().px(3).gap(6).items_center()
         .child(div().flex_1().text_size(10.5).font_semibold().text_color(t.muted).child(title))
         .child(div().flex_none().text_size(10).text_color(t.dim).child(String(items.length))))
-      .child(v_flex().id("omni-results-list").flex_1().min_h(0).gap(2).overflow_y_scrollbar().track_scroll(scroll)
+      .child(v_flex().id("wb-search-session-results-list").flex_1().min_h(0).gap(2).overflow_y_scrollbar().track_scroll(scroll)
         .children(items.map((item, index) => this.row(kind, item, index, t)))
         .when(!items.length, (e) => e.child(div().p(9).text_size(11).text_color(t.dim).child(status ?? "没有匹配的会话"))));
   }
 
-  previewAction(id, label, terminal, t) {
+  previewAction(id, label, terminal, t, cx) {
     return h_flex().id(id).h(21).px(7).flex_none().items_center().rounded(7)
       .when(this.actionBusy, (e) => e.bg(t.chrome).text_color(t.dim))
       .when(!this.actionBusy, (e) => e.bg(t.raised).text_color(t.foreground).cursor_pointer()
         .hover((s) => s.bg(t.hover))
-        .on_click((_event, cx) => this.activateSelected(cx, terminal)))
+        .on_click((_event, cx) => this.activate(cx, terminal)))
       .child(div().text_size(10).child(label));
   }
 
-  renderPreview(t) {
-    const selected = this.selectedItem();
-    const selectedKind = this.selection?.kind === "live" ? "LIVE" : "ARCHIVE";
-    return v_flex().id("omni-preview").flex_1().min_w(0).min_h(0).gap(6).px(10).py(7).rounded(10).bg(t.chrome)
+  renderPreview(cx, t, mode) {
+    const selected = this.selectedItem(mode);
+    const selectedKind = mode === "live" ? "LIVE" : "ARCHIVE";
+    return v_flex().id("wb-search-session-preview").flex_1().min_w(0).min_h(0).gap(6).px(10).py(7).rounded(10).bg(t.chrome)
       .child(h_flex().h(24).flex_none().items_center().gap(7)
         .child(div().flex_none().text_size(10).font_semibold().text_color(t.accent).child(selected ? selectedKind : "PREVIEW"))
-        .child(div().id("omni-preview-title").flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground)
+        .child(div().id("wb-search-preview-title").flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground)
           .child(selected?.title || unmarkedText(selected?.snippet) || "选择会话查看预览"))
-        .when(Boolean(selected), (e) => e.child(this.selection.kind === "live"
-          ? this.previewAction("omni-preview-action-live", "聚焦", false, t)
+        .when(Boolean(selected), (e) => e.child(mode === "live"
+          ? this.previewAction("wb-search-preview-action-live", "聚焦", false, t, cx)
           : h_flex().flex_none().gap(4)
-            .child(this.previewAction("omni-preview-action-chat", "Chat 打开", false, t))
-            .child(this.previewAction("omni-preview-action-terminal", "终端恢复", true, t))))
+            .child(this.previewAction("wb-search-preview-action-chat", "Chat 打开", false, t, cx))
+            .child(this.previewAction("wb-search-preview-action-terminal", "终端恢复", true, t, cx))))
         .when(this.actionBusy, (e) => e.child(div().text_size(10).text_color(t.dim).child("正在恢复…"))))
-      .child(v_flex().id("omni-preview-list").flex_1().min_h(0).gap(5).overflow_y_scrollbar().track_scroll(this.previewScroll)
+      .child(v_flex().id("wb-search-session-preview-list").flex_1().min_h(0).gap(5).overflow_y_scrollbar().track_scroll(this.previewScroll)
         .when(this.previewStatus, (e) => e.child(div().p(7).text_size(11).text_color(t.dim).child(this.previewStatus)))
         .children(this.preview.map((turn, index) => {
           const role = turn.role === "user" ? "我" : turn.role === "assistant" ? "AI" : turn.role === "live" ? "LIVE" : turn.role || "会话";
           const lines = previewText(turn.text).split("\n").map((line) => div().w_full().min_w(0).whitespace_normal().child(line || "\u00a0"));
-          return v_flex().id(`omni-preview-turn-${index}`).w_full().min_w(0).flex_none().gap(3).px(8).py(6).rounded(9)
+          return v_flex().id(`wb-search-session-preview-turn-${index}`).w_full().min_w(0).flex_none().gap(3).px(8).py(6).rounded(9)
             .when(turn.role === "user" || turn.role === "live", (e) => e.bg(t.raised))
             .child(div().text_size(10).text_color(turn.role === "assistant" ? t.accent : t.muted).child(role))
             .child(v_flex().w_full().min_w(0).text_size(11).text_color(t.foreground).children(lines));
         })));
   }
 
-  render() {
-    const t = theme();
-    const liveMode = this.mode === "live";
-    const kind = liveMode ? "live" : "archive";
-    const items = liveMode ? this.live : this.archived;
-    const status = liveMode ? this.liveStatus : this.archiveStatus;
-    const scroll = liveMode ? this.liveScroll : this.archiveScroll;
-    return v_flex().id("wb-omnisearch").track_focus(this.focusHandle).size_full().min_w(0).min_h(0).p(9).gap(7).bg(t.popover).text_color(t.foreground).text_size(12)
-      .on_key_down((event, cx) => this.keyDown(event, cx))
-      .child(h_flex().id("omni-search-row").h(36).flex_none().px(10).gap(8).items_center().rounded(11).border_1().border_color(t.accent).bg(t.background)
-        .child(svg("mods/workspace-chrome/search.svg").size(15).flex_none().text_color(t.dim))
-        .child(Input.new(this.input).flex_1().h_full().text_size(13).text_color(t.foreground))
-        .child(div().flex_none().text_size(10.5).text_color(t.dim).child(this.mode === "live" ? "活动会话" : "历史会话")))
-      .child(h_flex().id("omni-mode-row").h(26).flex_none().gap(5).items_center()
-        .child(this.modeButton("live", "Live", this.live.length, t))
-        .child(this.modeButton("archive", "归档", this.archived.length, t)))
-      .child(h_flex().id("omni-work-area").flex_1().min_h(0).min_w(0).gap(8)
-        .child(this.columnView(kind, liveMode ? "LIVE" : "归档会话", items, status, scroll, t).w(350).flex_none())
+  render(cx, { theme: t, mode = this.mode }) {
+    const currentMode = mode === "archive" ? "archive" : "live";
+    const kind = currentMode;
+    const items = kind === "live" ? this.live : this.archived;
+    const status = kind === "live" ? this.liveStatus : this.archiveStatus;
+    const scroll = kind === "live" ? this.liveScroll : this.archiveScroll;
+    return v_flex().id("wb-search-sessions").flex_1().min_w(0).min_h(0).gap(7)
+      .child(h_flex().id("wb-search-session-work-area").flex_1().min_h(0).min_w(0).gap(8)
+        .child(this.columnView(kind, kind === "live" ? "LIVE" : "历史会话", items, status, scroll, t).w(350).flex_none())
         .child(div().w(1).flex_none().bg(t.border))
-        .child(this.renderPreview(t)))
-      .when(Boolean(this.footerError), (e) => e.child(h_flex().id("omni-error-footer").w_full().min_w(0).px(8).py(5).rounded(8).bg(t.raised)
-        .child(div().flex_1().min_w(0).whitespace_normal().text_size(10.5).text_color(t.ansi1).child(this.footerError))))
-      .child(h_flex().id("omni-keyboard-footer").h(18).flex_none().items_center()
-        .child(div().flex_1().text_size(10).text_color(t.dim).child("↑↓ 选择  ·  Tab 切换  ·  Enter 聊天 / 聚焦  ·  ⇧↵ 终端恢复  ·  Esc 关闭")));
+        .child(this.renderPreview(cx, t, currentMode)))
+      .when(Boolean(this.footerError), (e) => e.child(h_flex().id("wb-search-session-error").w_full().min_w(0).px(8).py(5).rounded(8).bg(t.raised)
+        .child(div().flex_1().min_w(0).whitespace_normal().text_size(10.5).text_color(t.ansi1).child(this.footerError))));
   }
 }

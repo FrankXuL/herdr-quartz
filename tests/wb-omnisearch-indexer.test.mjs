@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { indexSessions, previewSession, searchSessions } from "../mods/wb-omnisearch/indexer.mjs";
+import { indexSessions, previewSession, searchSessions } from "../mods/wb-search/indexer.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const jsonl = (...rows) => `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`;
