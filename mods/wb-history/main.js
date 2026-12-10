@@ -6,18 +6,19 @@ import { h_flex, v_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { appHome, exec, nextCommand, notify, readTextFile, run, shared, spaces, theme, checking } from "herdr";
 
 const ROOTS = "ide.roots";
-const PROVIDERS = [
-  { id: "all", label: "全部" },
-  { id: "claude", label: "Claude" },
-  { id: "codex", label: "Codex" },
-  { id: "agy", label: "Agy" },
-];
 const PAGE_SIZE = 100;
-const FULL_COLOR_PROVIDERS = new Set(["claude", "codex", "agy"]);
+const LEGACY_FULL_COLOR_PROVIDERS = new Set(["claude", "codex", "agy"]);
+const CHAT_CONFIG_FIELDS = new Set(["host", "node", "hc", "version", "build", "installedAt", "env"]);
 
-function providerIcon(provider, size, fallbackColor) {
-  const path = `mods/chat/icons/providers/${provider}.svg`;
-  return (FULL_COLOR_PROVIDERS.has(provider) ? image(path) : svg(path).text_color(fallbackColor)).size(size).flex_none();
+function providerIcon(provider, size, fallbackColor, providers = null) {
+  const details = Array.isArray(providers) ? providers.find((item) => item.id === provider) : null;
+  if (!details || !Object.hasOwn(details, "icon")) {
+    const path = `mods/chat/icons/providers/${provider}.svg`;
+    return (LEGACY_FULL_COLOR_PROVIDERS.has(provider) ? image(path) : svg(path).text_color(fallbackColor)).size(size).flex_none();
+  }
+  if (!details.icon) return svg("mods/chat/icons/terminal.svg").size(size).flex_none().text_color(fallbackColor);
+  const path = details.icon.startsWith("mods/") ? details.icon : `mods/chat/icons/providers/${details.icon}.svg`;
+  return (details.tint ? svg(path).text_color(fallbackColor) : image(path)).size(size).flex_none();
 }
 
 const activeSpace = () => spaces().find((space) => space.active) ?? null;
@@ -56,6 +57,35 @@ async function chatConfig() {
     readTextFile(`${home}/data/herdr-chat/settings.json`),
   ]);
   return { installed: JSON.parse(installed || "{}"), settings: JSON.parse(settings || "{}") };
+}
+
+async function terminalRestoreOptions(provider, registryProviderMetadata) {
+  const { installed, settings } = await chatConfig();
+  const prefs = settings?.[provider] && typeof settings[provider] === "object" ? settings[provider] : {};
+  return {
+    ...((prefs.command || !registryProviderMetadata) ? { command: prefs.command || installed?.[provider] || provider } : {}),
+    args: argvList(prefs.args),
+    tui: argvList(prefs.tui),
+  };
+}
+
+async function legacyProviderChoices(sessions, existing = []) {
+  const choices = new Map(existing.map((item) => [item.id, item]));
+  const add = (id, details = null) => {
+    if (typeof id !== "string" || !id || id === "all" || choices.has(id)) return;
+    choices.set(id, { id, label: details?.label || id });
+  };
+  for (const session of sessions) add(session?.provider);
+  try {
+    const { installed, settings } = await chatConfig();
+    for (const [id, command] of Object.entries(installed ?? {})) {
+      if (!CHAT_CONFIG_FIELDS.has(id) && typeof command === "string" && command) add(id, settings?.[id]);
+    }
+    for (const [id, details] of Object.entries(settings ?? {})) {
+      if (!CHAT_CONFIG_FIELDS.has(id) && details && typeof details === "object" && !Array.isArray(details)) add(id, details);
+    }
+  } catch {}
+  return [...choices.values()];
 }
 
 async function runtimeNode() {
@@ -98,6 +128,8 @@ function button(id, label, selected, t, action, tip = null) {
 export default class History extends View {
   init(_props, cx) {
     this.provider = "all";
+    this.providers = [];
+    this.registryProviderMetadata = false;
     this.query = "";
     this.sessions = [];
     this.selected = null;
@@ -185,14 +217,20 @@ export default class History extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const args = await historyCliArgs("list", ["--cwd", folder, "--provider", provider, "--limit", String(limit)]);
+        const args = await historyCliArgs("list", ["--cwd", folder, "--provider", provider, "--limit", String(limit), "--app-home", appHome(), "--include-providers"]);
         const result = await exec(args.command, args.args);
         if (result.code !== 0) throw new Error((result.stderr || result.stdout || "History command failed").trim());
-        const sessions = JSON.parse(result.stdout || "[]");
+        const payload = JSON.parse(result.stdout || "[]");
+        const sessions = Array.isArray(payload) ? payload : payload?.sessions;
         if (!Array.isArray(sessions)) throw new Error("History command returned an invalid session list");
+        const providers = Array.isArray(payload?.providers)
+          ? payload.providers.filter((item) => item && typeof item.id === "string" && item.id && item.id !== "all")
+          : await legacyProviderChoices(sessions, this.providers);
         const current = activeSpace();
         if (this.listToken !== token || this.wantedListKey !== requestedKey || this.listKey(current, workspaceFolder(current)) !== requestedKey) return;
         this.sessions = sessions;
+        this.providers = providers;
+        this.registryProviderMetadata = Array.isArray(payload?.providers);
         this.status = null;
       } catch (error) {
         if (this.listToken === token && this.wantedListKey === requestedKey) {
@@ -234,7 +272,7 @@ export default class History extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const args = await historyCliArgs("preview", ["--provider", session.provider, "--ref", session.sessionRef, "--turns", "8"]);
+        const args = await historyCliArgs("preview", ["--provider", session.provider, "--ref", session.sessionRef, "--turns", "8", "--app-home", appHome()]);
         const result = await exec(args.command, args.args);
         if (this.previewToken !== token) return;
         if (result.code !== 0) throw new Error((result.stderr || result.stdout || "Preview command failed").trim());
@@ -302,11 +340,10 @@ export default class History extends View {
     if (!space?.id) return;
     const folder = session.cwd || workspaceFolder(space);
     const capturedSpace = space?.id;
+    const registryProviderMetadata = this.registryProviderMetadata;
     const title = oneLine(session.title || `${session.provider} resume`, 48);
     (async () => {
       try {
-        const { installed, settings } = await chatConfig();
-        const prefs = settings?.[session.provider] && typeof settings[session.provider] === "object" ? settings[session.provider] : {};
         const action = await stateCommand({
           key: `history:${sessionKey(session)}`,
           kind: "agent",
@@ -318,9 +355,8 @@ export default class History extends View {
         }, {
           spaceId: capturedSpace,
           name: title,
-          command: prefs.command || installed?.[session.provider] || session.provider,
-          args: argvList(prefs.args),
-          tui: argvList(prefs.tui),
+          appHome: appHome(),
+          ...await terminalRestoreOptions(session.provider, registryProviderMetadata),
         });
         run(action.kind, action.args);
       } catch (error) {
@@ -334,6 +370,7 @@ export default class History extends View {
     const selected = this.selectedSession();
     const filtered = this.filteredSessions();
     const activeSpaceId = activeSpace()?.id ?? "none";
+    const filters = [{ id: "all", label: "全部" }, ...this.providers.map((provider) => ({ ...provider, label: provider.label || provider.id }))];
     const stop = (_e, cx) => cx.stop_propagation();
     const restoreAction = (id, session, icon, label, fn, primary = false) => h_flex().id(id).h(28).min_w(0).flex_1().px(8).gap(6).items_center().justify_center().rounded(9)
       .cursor_pointer().bg(primary ? t.selected : t.raised).text_size(11.5).text_color(t.foreground)
@@ -356,7 +393,7 @@ export default class History extends View {
           if (next !== this.hovered) { this.hovered = next; cx.notify(); }
         })
         .on_click((_e, cx) => this.select(session, cx))
-        .child(providerIcon(session.provider, 15, t.muted))
+        .child(providerIcon(session.provider, 15, t.muted, this.providers))
         .child(v_flex().flex_1().min_w(0).gap(2)
           .child(div().w_full().min_w(0).truncate().text_size(12.3).text_color(t.foreground).child(oneLine(title, 120)))
           .child(h_flex().min_w(0).gap(4).items_center().text_size(10.5).text_color(t.muted)
@@ -376,7 +413,7 @@ export default class History extends View {
             .child(svg("mods/workspace-chrome/chevron-left.svg").size(13))
             .child(div().text_size(11.5).child("返回")))
           .child(div().flex_1())
-          .child(providerIcon(selected.provider, 14, t.muted))
+          .child(providerIcon(selected.provider, 14, t.muted, this.providers))
           .child(div().flex_none().text_size(10.5).text_color(t.dim).child(relativeTime(selected.updatedAt))))
         .child(div().id("history-detail-title").w_full().min_w(0).whitespace_normal().font_semibold().text_size(15).text_color(t.foreground)
           .child(oneLine(selected.title || selected.firstMessage || "未命名会话", 160)))
@@ -403,7 +440,7 @@ export default class History extends View {
         .child(h_flex().id("history-refresh").size(24).flex_none().items_center().justify_center().rounded_full().cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
           .tooltip("刷新历史").on_click((_e, cx) => this.requestLoad(cx)).child(svg("mods/wb-explorer/icons/refresh.svg").size(12))))
       .child(h_flex().id("history-filter-row").h(22).flex_none().gap(4).items_center()
-        .children(PROVIDERS.map((item) => button(`history-provider-${item.id}`, item.label, this.provider === item.id, t, (_e, cx) => {
+        .children(filters.map((item) => button(`history-provider-${item.id}`, item.label, this.provider === item.id, t, (_e, cx) => {
           if (this.provider === item.id) return;
           this.provider = item.id;
           this.limit = PAGE_SIZE;

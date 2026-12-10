@@ -1,5 +1,5 @@
-// Pure workspace snapshot and recovery planning helpers. Keep Node I/O in
-// state-cli.mjs so the same decisions can be used by both restore views.
+// Keep workspace and recovery decisions pure. Node direct callers read the
+// single built-in registry source; embedded callers pass the app registry.
 
 export const STATE_VERSION = 1;
 
@@ -7,30 +7,96 @@ const object = (value) => value && typeof value === "object" && !Array.isArray(v
 const text = (value) => typeof value === "string" && value.length ? value : null;
 const positiveInt = (value) => Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
 
-const PROVIDERS = new Map([
-  ["pi", "pi"], ["claude", "claude"], ["claude-code", "claude"],
-  ["codex", "codex"], ["agy", "agy"], ["antigravity", "agy"],
-]);
+const registryRows = (registry) => Array.isArray(registry) ? registry : registry && typeof registry === "object" ? Object.values(registry) : [];
 
-export function providerForTerminal(terminal) {
-  for (const value of [terminal?.agent, terminal?.status?.app, terminal?.app, terminal?.report?.app, terminal?.program?.key]) {
-    const provider = PROVIDERS.get(String(value ?? "").toLowerCase());
+let builtinProviders;
+
+/** Node callers can read the single built-in registry source. Sandbox callers pass the app registry. */
+function defaultProviderRegistry() {
+  if (builtinProviders) return builtinProviders;
+  const getBuiltinModule = globalThis.process?.getBuiltinModule;
+  if (typeof getBuiltinModule !== "function") return [];
+  try {
+    const fs = getBuiltinModule("node:fs");
+    const { fileURLToPath } = getBuiltinModule("node:url");
+    for (const relative of ["../../data/quartz/providers/builtin.json", "../../runtime/providers/builtin.json"]) {
+      try {
+        const file = fileURLToPath(new URL(relative, import.meta.url));
+        const value = JSON.parse(fs.readFileSync(file, "utf8"));
+        if (Array.isArray(value)) {
+          builtinProviders = value;
+          return builtinProviders;
+        }
+      } catch {}
+    }
+  } catch {}
+  return [];
+}
+
+function providerRecords(registry) {
+  return registry == null ? defaultProviderRegistry() : registryRows(registry);
+}
+
+function registeredProvider(value, registry = null) {
+  const normalized = String(value ?? "").toLowerCase();
+  if (!normalized) return null;
+  return providerRecords(registry).find((provider) => typeof provider?.id === "string"
+    && [provider.id, provider.herdrApp].some((name) => typeof name === "string" && name.toLowerCase() === normalized)) ?? null;
+}
+
+function providerId(value, registry = null) {
+  return registeredProvider(value, registry)?.id ?? null;
+}
+
+function normalizedProviderId(value, registry = null) {
+  return providerId(value, registry) ?? (/^[a-z][a-z0-9_-]*$/i.test(String(value ?? "")) ? String(value).toLowerCase() : null);
+}
+
+function executableName(value) {
+  if (Array.isArray(value)) value = value[0];
+  if (typeof value !== "string" || !value.trim()) return null;
+  const match = /^(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(value.trim());
+  const executable = match?.[1] ?? match?.[2] ?? match?.[3];
+  return executable?.split(/[\\/]/).at(-1).replace(/\.(?:exe|cmd|bat)$/i, "").toLowerCase() ?? null;
+}
+
+function providerFromCommand(value, registry) {
+  const name = executableName(value);
+  if (!name) return null;
+  const rows = providerRecords(registry);
+  const record = rows.find((provider) => [provider?.id, provider?.command, provider?.resolvedCommand]
+    .some((command) => executableName(command) === name));
+  return record?.id ?? (name === "pi-coding-agent" && rows.some((provider) => provider.id === "pi") ? "pi" : null);
+}
+
+export function providerForTerminal(terminal, registry = null) {
+  for (const value of [terminal?.agent, terminal?.status?.app, terminal?.app, terminal?.report?.app, terminal?.provider, terminal?.program?.key]) {
+    const provider = providerId(value, registry);
+    if (provider) return provider;
+  }
+  for (const value of [
+    typeof terminal?.program === "string" ? terminal.program : null,
+    terminal?.program?.command, terminal?.program?.path, terminal?.program?.executable, terminal?.program?.name,
+    terminal?.foreground?.command, terminal?.command, terminal?.foreground?.argv?.[0], terminal?.argv?.[0],
+  ]) {
+    const provider = providerFromCommand(value, registry);
     if (provider) return provider;
   }
   return null;
 }
 
 /** Convert a local provider session reference to the raw id its TUI command accepts. Pi uses its session file. */
-export function providerSessionId(providerValue, reference) {
-  const provider = PROVIDERS.get(String(providerValue ?? "").toLowerCase());
+export function providerSessionId(providerValue, reference, registry = null) {
+  const record = registeredProvider(providerValue, registry);
+  const provider = record?.id;
   const ref = text(reference);
   if (!provider || !ref) return null;
+  const template = Array.isArray(record.tuiResumeArgs) ? record.tuiResumeArgs : [];
+  if (template.includes("{ref}")) return ref;
   const leaf = ref.split(/[\\/]/).pop() ?? "";
-  if (provider === "pi") return ref;
-  if (provider === "claude") return leaf.replace(/\.jsonl$/i, "") || null;
-  if (provider === "codex") return /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\.jsonl)?$/i.exec(leaf)?.[1]
+  if (record.history?.driver === "codex-jsonl") return /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\.jsonl)?$/i.exec(leaf)?.[1]
     ?? (leaf && !leaf.includes(".") ? leaf : null);
-  return leaf.replace(/\.db$/i, "") || null;
+  return leaf.replace(/\.(?:db|jsonl)$/i, "") || null;
 }
 
 function stateTime(terminal) {
@@ -58,10 +124,10 @@ function paneKey(spaceId, tabId, layoutPath, node) {
   return text(node?.content?.props?.restoreKey) ?? text(node?.restoreKey) ?? `${spaceId}/${tabId}:${layoutPath.length ? layoutPath.join(".") : "0"}`;
 }
 
-function chatRecord(chat, props, chats) {
+function chatRecord(chat, props, chats, providerRegistry = null) {
   const registry = object(chats?.[chat]);
   if (!registry) return null;
-  const provider = PROVIDERS.get(String(registry.provider ?? "").toLowerCase()) ?? null;
+  const provider = normalizedProviderId(registry.provider, providerRegistry);
   const cwd = text(registry.cwd);
   const sessionFile = text(registry.sessionFile);
   const sessionId = text(registry.sessionId);
@@ -79,7 +145,12 @@ function chatRecord(chat, props, chats) {
   };
 }
 
-function argvSession(provider, terminal) {
+function argvSession(provider, terminal, providerRegistry = null) {
+  const record = registeredProvider(provider, providerRegistry);
+  const template = Array.isArray(record?.tuiResumeArgs) ? record.tuiResumeArgs : [];
+  const placeholder = template.includes("{ref}") ? "{ref}" : "{id}";
+  const marker = template.indexOf(placeholder);
+  const prefix = marker > 0 ? template.slice(0, marker) : [];
   const lists = [terminal?.foreground?.argv, terminal?.argv].filter(Array.isArray);
   const readOption = (argv, options) => {
     for (const option of options) {
@@ -92,25 +163,29 @@ function argvSession(provider, terminal) {
   };
   for (const argv of lists) {
     let session = null;
-    if (provider === "pi") session = readOption(argv, ["--session"]);
-    else if (provider === "claude") session = readOption(argv, ["--resume", "--session-id"]);
-    else if (provider === "agy") session = readOption(argv, ["--conversation"]);
-    else if (provider === "codex") {
-      const resume = argv.indexOf("resume");
-      if (resume >= 0) session = argv.slice(resume + 1).find((value) => typeof value === "string" && value && !value.startsWith("-")) ?? null;
+    const option = [...prefix].reverse().find((value) => value.startsWith("-"));
+    if (option) session = readOption(argv, [option]);
+    if (!session && prefix.length) {
+      const markerIndex = argv.indexOf(prefix.at(-1));
+      if (markerIndex >= 0) session = argv.slice(markerIndex + 1).find((value) => typeof value === "string" && value && !value.startsWith("-")) ?? null;
     }
     if (session) return session;
   }
   return null;
 }
 
-function sessionForTui(provider, terminal, tuiSessions) {
+function sessionForTui(provider, terminal, tuiSessions, providerRegistry = null) {
   const supplied = object(tuiSessions?.[terminal.address]);
+  const argvRef = argvSession(provider, terminal, providerRegistry);
   const session = text(supplied?.sessionId) ?? text(supplied?.session) ?? text(supplied?.sessionFile)
-    ?? text(terminal.labels?.["herdr-chat.session"]) ?? argvSession(provider, terminal);
+    ?? text(terminal.labels?.["herdr-chat.session"]) ?? argvRef;
   if (!session) return {};
-  const sessionId = providerSessionId(provider, session);
-  return sessionId ? { sessionId } : {};
+  const sessionId = providerSessionId(provider, session, providerRegistry);
+  const record = registeredProvider(provider, providerRegistry);
+  const sessionFile = text(supplied?.sessionFile)
+    ?? (record?.history?.driver === "myflicker-jsonl" && typeof argvRef === "string"
+      && (argvRef.startsWith("/") || /^[A-Za-z]:[\\/]/.test(argvRef)) && /\.jsonl$/i.test(argvRef) ? argvRef : null);
+  return sessionId ? { sessionId, ...(sessionFile ? { sessionFile } : {}) } : {};
 }
 
 function normalizeProcess(value) {
@@ -123,7 +198,7 @@ function normalizeProcess(value) {
   return { terminal, ...(pid ? { pid } : {}), ...(foregroundPid ? { foregroundPid } : {}), ...(createdAt != null ? { createdAt } : {}) };
 }
 
-function normalizePane(pane) {
+function normalizePane(pane, providerRegistry = null) {
   const source = object(pane);
   if (!source || !text(source.key)) return null;
   const kind = source.kind;
@@ -134,7 +209,7 @@ function normalizePane(pane) {
     if (!chat) return null;
     return {
       ...common, chat,
-      ...(PROVIDERS.get(String(source.provider ?? "").toLowerCase()) ? { provider: PROVIDERS.get(String(source.provider).toLowerCase()) } : {}),
+      ...(normalizedProviderId(source.provider, providerRegistry) ? { provider: normalizedProviderId(source.provider, providerRegistry) } : {}),
       ...(text(source.cwd) ? { cwd: source.cwd } : {}),
       ...(text(source.sessionFile) ? { sessionFile: source.sessionFile } : {}),
       ...(text(source.sessionId) ? { sessionId: source.sessionId } : {}),
@@ -144,11 +219,11 @@ function normalizePane(pane) {
     };
   }
   if (kind === "agent") {
-    const agent = PROVIDERS.get(String(source.agent ?? source.provider ?? "").toLowerCase());
+    const agent = normalizedProviderId(source.agent ?? source.provider, providerRegistry);
     const cwd = text(source.cwd);
     if (!agent || !cwd) return null;
     const sessionFile = text(source.sessionFile);
-    const sessionId = text(source.sessionId) ?? providerSessionId(agent, sessionFile);
+    const sessionId = text(source.sessionId) ?? providerSessionId(agent, sessionFile, providerRegistry);
     return { ...common, agent, cwd, ...(sessionFile ? { sessionFile } : {}), ...(sessionId ? { sessionId } : {}), ...(text(source.title) ? { title: source.title } : {}), ...(text(source.paneId) ? { paneId: source.paneId } : {}), ...(text(source.terminal) ? { terminal: source.terminal } : {}), ...(Array.isArray(source.layoutPath) ? { layoutPath: source.layoutPath.filter((x) => Number.isInteger(x) && x >= 0) } : []) };
   }
   if (kind === "file") {
@@ -159,7 +234,7 @@ function normalizePane(pane) {
   if (kind === "terminal") {
     const cwd = text(source.cwd);
     if (!cwd) return null;
-    const provider = PROVIDERS.get(String(source.provider ?? "").toLowerCase());
+    const provider = normalizedProviderId(source.provider, providerRegistry);
     return { ...common, cwd, ...(text(source.on) ? { on: source.on } : {}), ...(provider ? { provider } : {}), ...(text(source.sessionFile) ? { sessionFile: source.sessionFile } : {}), ...(text(source.sessionId) ? { sessionId: source.sessionId } : {}), ...(text(source.paneId) ? { paneId: source.paneId } : {}), ...(Array.isArray(source.layoutPath) ? { layoutPath: source.layoutPath.filter((x) => Number.isInteger(x) && x >= 0) } : []) };
   }
   return null;
@@ -183,7 +258,7 @@ function normalizeLayout(layout, paneKeys) {
   return null;
 }
 
-function snapshotPaneForLeaf({ node, spaceId, tabId, path, panes, terminals, chats, tuiSessions, space, tab }) {
+function snapshotPaneForLeaf({ node, spaceId, tabId, path, panes, terminals, chats, tuiSessions, providerRegistry, space, tab }) {
   const content = object(node?.content) ?? {};
   const meta = panes.find((pane) => pane.pane === node?.id || pane.id === node?.id) ?? {};
   const key = paneKey(spaceId, tabId, path, node);
@@ -193,7 +268,7 @@ function snapshotPaneForLeaf({ node, spaceId, tabId, path, panes, terminals, cha
   const on = text(meta.on) ?? text(space.machine);
   if (content.mod === "chat") {
     const chat = text(props.chat);
-    const record = chat && chatRecord(chat, props, chats);
+    const record = chat && chatRecord(chat, props, chats, providerRegistry);
     if (!record) return null;
     const host = terminals.find((item) => item.address === chats?.[chat]?.terminal)
       ?? terminals.find((item) => item.labels?.["herdr-chat.chat"] === chat && !item.labels?.["herdr-chat.tui"]) ?? null;
@@ -207,9 +282,9 @@ function snapshotPaneForLeaf({ node, spaceId, tabId, path, panes, terminals, cha
     if (terminal?.labels?.["herdr-chat.chat"] && !terminal?.labels?.["herdr-chat.tui"]) return null;
     const cwd = text(meta.cwd) ?? text(terminal?.foreground?.cwd) ?? text(terminal?.cwd) ?? text(space.folder);
     if (!cwd) return null;
-    const provider = providerForTerminal(terminal);
+    const provider = providerForTerminal(terminal, providerRegistry);
     if (provider) {
-      const session = sessionForTui(provider, terminal, tuiSessions);
+      const session = sessionForTui(provider, terminal, tuiSessions, providerRegistry);
       return { key, kind: "agent", paneId: text(node?.id), layoutPath: path, agent: provider, cwd, ...session, title: text(meta.title) ?? text(node.content?.title) ?? text(terminal?.title) ?? text(terminal?.name) ?? text(tab?.name) ?? "", terminal: termAddress, ...(terminal ? { process: terminalProcess(terminal) } : {}) };
     }
     return { key, kind: "terminal", paneId: text(node?.id), layoutPath: path, cwd, ...(on ? { on } : {}), ...(terminal ? { process: terminalProcess(terminal) } : {}) };
@@ -235,7 +310,7 @@ function mapLayout(node, spaceId, tabId, path, context, paneList) {
 
 /** Build the durable v1 snapshot from Herdr spaces, the layout document, and local process records. */
 export function createSnapshot({
-  spaces = [], activeSpaceId = null, paneTrees = {}, panes = [], terminals = [], chats = {}, tuiSessions = {}, savedAt = Date.now(),
+  spaces = [], activeSpaceId = null, paneTrees = {}, panes = [], terminals = [], chats = {}, tuiSessions = {}, providerRegistry = null, savedAt = Date.now(),
 } = {}) {
   const sourceSpaces = Array.isArray(spaces) ? spaces : [];
   const paneList = Array.isArray(panes) ? panes : [];
@@ -249,8 +324,8 @@ export function createSnapshot({
       if (!text(tab?.id)) continue;
       const rawTree = paneTrees?.[tab.id] ?? tab.layout ?? tab.root ?? null;
       const paneNodes = [];
-      const mapped = mapLayout(rawTree, space.id, tab.id, [], { panes: paneList, terminals: terminalList, chats, tuiSessions, space, tab }, paneNodes);
-      const panesForTab = (mapped?.panes ?? paneNodes).map(normalizePane).filter(Boolean);
+      const mapped = mapLayout(rawTree, space.id, tab.id, [], { panes: paneList, terminals: terminalList, chats, tuiSessions, providerRegistry, space, tab }, paneNodes);
+      const panesForTab = (mapped?.panes ?? paneNodes).map((pane) => normalizePane(pane, providerRegistry)).filter(Boolean);
       const keys = new Set(panesForTab.map((pane) => pane.key));
       const layout = normalizeLayout(mapped?.layout, keys);
       tabs.push({
@@ -271,11 +346,11 @@ export function createSnapshot({
       tabs: usableTabs,
     });
   }
-  return normalizeSnapshot({ v: STATE_VERSION, savedAt, activeSpaceId: active, spaces: resultSpaces });
+  return normalizeSnapshot({ v: STATE_VERSION, savedAt, activeSpaceId: active, spaces: resultSpaces }, providerRegistry);
 }
 
 /** Normalize and validate a v1 snapshot; unsupported/empty panes are removed. */
-export function normalizeSnapshot(value) {
+export function normalizeSnapshot(value, providerRegistry = null) {
   const source = object(value);
   if (!source || Number(source.v) !== STATE_VERSION || !Array.isArray(source.spaces)) return null;
   const spaces = [];
@@ -284,7 +359,7 @@ export function normalizeSnapshot(value) {
     const tabs = [];
     for (const tab of Array.isArray(entry.tabs) ? entry.tabs : []) {
       if (!text(tab?.id)) continue;
-      const panes = (Array.isArray(tab.panes) ? tab.panes : []).map(normalizePane).filter(Boolean);
+      const panes = (Array.isArray(tab.panes) ? tab.panes : []).map((pane) => normalizePane(pane, providerRegistry)).filter(Boolean);
       if (!panes.length) continue;
       const keys = new Set(panes.map((pane) => pane.key));
       const layout = normalizeLayout(tab.layout, keys);
@@ -444,8 +519,8 @@ function splitDirection(layout, key, parentType = null) {
  * `currentSpaces[].restoreKeys` lets callers reconcile actions completed just
  * before a crash; `consumeRecoveryPlan` gives normal partial retries the same key.
  */
-export function detectRecoveryPlan(snapshotValue, currentSpaces = [], liveTerminals = []) {
-  const snapshot = normalizeSnapshot(snapshotValue);
+export function detectRecoveryPlan(snapshotValue, currentSpaces = [], liveTerminals = [], providerRegistry = null) {
+  const snapshot = normalizeSnapshot(snapshotValue, providerRegistry);
   if (!snapshot) return { eligible: false, reason: "invalid-snapshot", actions: [], skipped: [] };
   if (!Array.isArray(liveTerminals)) return { eligible: false, reason: "terminal-state-unknown", actions: [], skipped: [] };
   const existingSpaces = Array.isArray(currentSpaces) ? currentSpaces : [];
@@ -502,7 +577,7 @@ export function detectRecoveryPlan(snapshotValue, currentSpaces = [], liveTermin
       splitDirection: direction,
       targetPane: targetPane ?? null,
       anchorPane: paneTarget(anchorPane),
-      command: restoreCommand(pane, { spaceId: target.spaceId, name: target.tabName || target.spaceName || target.pane.kind, targetPaneId: targetPane && target.pane.kind === "agent" ? paneIdentity(targetPane) : null, splitDirection: direction }),
+      command: restoreCommand(pane, { spaceId: target.spaceId, name: target.tabName || target.spaceName || target.pane.kind, targetPaneId: targetPane && target.pane.kind === "agent" ? paneIdentity(targetPane) : null, splitDirection: direction, providerRegistry }),
     });
   }
   return actions.length
@@ -516,33 +591,40 @@ function stableUid(key) {
   return `restore-${hash.toString(36)}`;
 }
 
-function idFromRef(provider, ref) {
-  return providerSessionId(provider, ref);
+function idFromRef(provider, ref, providerRegistry = null) {
+  return providerSessionId(provider, ref, providerRegistry);
 }
 
 /** Return a provider's resume argv as separate arguments, or null if no ref is known. */
-export function providerResumeArgv(providerValue, sessionRef, { command, args = [], tui = [] } = {}) {
-  const provider = PROVIDERS.get(String(providerValue ?? "").toLowerCase());
+export function providerResumeArgv(providerValue, sessionRef, { command, args = [], tui = [], providerRegistry = null, env = null } = {}) {
+  const registry = providerRegistry ?? defaultProviderRegistry();
+  const provider = providerId(providerValue, registry);
   const ref = text(sessionRef);
   if (!provider || !ref) return null;
-  const program = text(command) ?? provider;
+  const record = registeredProvider(provider, registry);
+  if (!record) return null;
+  const envCommand = typeof record?.commandEnv === "string"
+    ? env?.[record.commandEnv] ?? globalThis.process?.env?.[record.commandEnv]
+    : null;
+  const program = text(command) ?? text(envCommand) ?? text(record?.resolvedCommand) ?? text(record?.command) ?? provider;
   const extra = Array.isArray(args) ? args.filter((arg) => typeof arg === "string") : [];
-  let argv;
-  if (provider === "pi") argv = [program, "--session", ref];
-  else if (provider === "claude") argv = [program, "--resume", idFromRef(provider, ref)];
-  else if (provider === "codex") argv = [program, ...extra, "resume", idFromRef(provider, ref)];
-  else argv = [program, "--conversation", idFromRef(provider, ref)];
+  const template = Array.isArray(record?.tuiResumeArgs) ? record.tuiResumeArgs : null;
+  if (!Array.isArray(template) || !template.length) return null;
+  const id = idFromRef(provider, ref, registry) ?? ref;
+  const extraArgs = template.includes("resume") ? extra : [];
+  const resumeArgs = template.map((part) => String(part).replaceAll("{ref}", ref).replaceAll("{id}", id));
+  const argv = [program, ...extraArgs, ...resumeArgs];
   if (Array.isArray(tui) && tui.every((part) => typeof part === "string") && tui.length) return [...tui, ...argv.slice(1)];
   return argv;
 }
 
 /** Build safe Herdr action args for history and workspace recovery. */
-export function restoreCommand(paneValue, { spaceId = null, name = null, command = null, args = [], tui = [], targetPaneId = null, splitDirection: direction = "right", chat = null } = {}) {
+export function restoreCommand(paneValue, { spaceId = null, name = null, command = null, args = [], tui = [], targetPaneId = null, splitDirection: direction = "right", chat = null, providerRegistry = null, env = null } = {}) {
   const source = object(paneValue);
   if (!source) return null;
   const key = text(source.key) ?? `${source.kind ?? "pane"}:${source.agent ?? source.provider ?? ""}:${source.sessionId ?? source.sessionFile ?? source.path ?? source.cwd ?? ""}`;
   const paneChat = text(source.chat) ?? text(chat) ?? `c-${stableUid(key).slice("restore-".length)}`;
-  const pane = normalizePane({ ...source, key, ...(source.kind === "chat" ? { chat: paneChat } : {}) });
+  const pane = normalizePane({ ...source, key, ...(source.kind === "chat" ? { chat: paneChat } : {}) }, providerRegistry);
   if (!pane) return null;
   const tabName = text(name) ?? pane.title ?? (pane.kind === "file" ? pane.path.split(/[\\/]/).pop() : pane.kind === "chat" ? pane.title ?? pane.chat : pane.agent ?? pane.provider ?? pane.kind);
   const common = { name: tabName, ...(text(spaceId) ? { space: spaceId } : {}) };
@@ -564,10 +646,13 @@ export function restoreCommand(paneValue, { spaceId = null, name = null, command
   }
   const cwd = pane.cwd;
   const provider = pane.agent ?? pane.provider;
-  const sessionRef = pane.kind === "agent" && provider !== "pi"
+  const record = registeredProvider(provider, providerRegistry);
+  const sessionTemplate = Array.isArray(record?.tuiResumeArgs) ? record.tuiResumeArgs : [];
+  const usesFileReference = sessionTemplate.includes("{ref}");
+  const sessionRef = pane.kind === "agent" && !usesFileReference
     ? pane.sessionId ?? pane.sessionFile
     : pane.sessionFile ?? pane.sessionId;
-  const argv = provider && sessionRef ? providerResumeArgv(provider, sessionRef, { command, args, tui }) : null;
+  const argv = provider && sessionRef ? providerResumeArgv(provider, sessionRef, { command, args, tui, providerRegistry, env }) : null;
   if (targetPaneId && pane.kind === "agent" && argv) {
     return { kind: "pane.split", key: pane.key, args: { pane: targetPaneId, direction, argv } };
   }

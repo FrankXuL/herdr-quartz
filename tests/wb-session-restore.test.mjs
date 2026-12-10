@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   consumeRecoveryPlan,
   createSnapshot,
@@ -557,7 +558,8 @@ test("state CLI reads, atomically writes, skips unchanged content, and consumes 
     assert.equal(repeated.changed, false);
     assert.deepEqual(await readWorkspaceState(appHome), consumed.snapshot);
 
-    const output = execFileSync(process.execPath, [path.resolve("mods/wb-session-restore/state-cli.mjs"), "command", JSON.stringify({ kind: "agent", key: "cli", agent: "codex", cwd: "/repo", sessionId: "01234567-89ab-cdef-0123-456789abcdef" }), JSON.stringify({ spaceId: "s" })], { encoding: "utf8" });
+    const stateCli = fileURLToPath(new URL("../mods/wb-session-restore/state-cli.mjs", import.meta.url));
+    const output = execFileSync(process.execPath, [stateCli, "command", JSON.stringify({ kind: "agent", key: "cli", agent: "codex", cwd: "/repo", sessionId: "01234567-89ab-cdef-0123-456789abcdef" }), JSON.stringify({ spaceId: "s" })], { encoding: "utf8" });
     const command = JSON.parse(output);
     assert.equal(command.kind, "tab.new");
     assert.deepEqual(command.args.argv, ["codex", "resume", "01234567-89ab-cdef-0123-456789abcdef"]);

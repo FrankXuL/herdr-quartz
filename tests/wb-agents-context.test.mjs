@@ -328,7 +328,7 @@ test("Agents main polls uncovered live terminals, passes covered identities as s
 
   const poll = source.match(/\n  pollContext\(cx\) \{([\s\S]*?)\n  \}/)?.[1] ?? "";
   assert.match(poll, /if \(checking\(\) \|\| this\.contextPolling\) return/);
-  assert.match(poll, /contextTerminals\(terminals\(\)\)/);
+  assert.match(poll, /contextTerminals\(terminals\(\), shared\("quartz\.providers\.registry"\)\)/);
   assert.match(poll, /contextFor\(\{[\s\S]*shared: store[\s\S]*address: terminal\.address[\s\S]*chatId: terminal\.labels\?\.\["herdr-chat\.chat"\]/);
   assert.match(poll, /skip\.push\(terminal\.address\)/, "fresh shared chat readings should not trigger a transcript scan");
   assert.match(poll, /args\.push\("--skip", skip\.join\(","\)\)/);
@@ -337,7 +337,7 @@ test("Agents main polls uncovered live terminals, passes covered identities as s
 
   const resolve = source.match(/\n  contextForTerminal\(terminal, contextStore\) \{([\s\S]*?)\n  \}/)?.[1] ?? "";
   assert.match(resolve, /shared: contextStore/);
-  assert.match(resolve, /tui: supportedProviderForTerminal\(terminal\) \? this\.contextReadings : \{\}/);
+  assert.match(resolve, /tui: supportedProviderForTerminal\(terminal, shared\("quartz\.providers\.registry"\)\) \? this\.contextReadings : \{\}/);
   assert.match(source, /\.tooltip\(tooltip\)/);
   assert.match(source, /\.w\(`\$\{percent\}%`\)/);
 });

@@ -106,7 +106,7 @@ export default class Agents extends View {
   // Read local supported TUI terminals not already covered by the shared chat store.
   pollContext(cx) {
     if (checking() || this.contextPolling) return;
-    const all = contextTerminals(terminals());
+    const all = contextTerminals(terminals(), shared("quartz.providers.registry"));
     const store = shared("quartz.chat.context") ?? {};
     const skip = [];
     const now = Date.now();
@@ -152,7 +152,7 @@ export default class Agents extends View {
     if (!terminal?.address) return null;
     return contextFor({
       shared: contextStore,
-      tui: supportedProviderForTerminal(terminal) ? this.contextReadings : {},
+      tui: supportedProviderForTerminal(terminal, shared("quartz.providers.registry")) ? this.contextReadings : {},
       address: terminal.address,
       chatId: terminal.labels?.["herdr-chat.chat"],
     });

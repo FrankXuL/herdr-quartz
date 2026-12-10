@@ -1,6 +1,6 @@
 #!/bin/sh
-# Installs the Quartz layout: its wb-* mods, bundled upstream mods and the editor mods it
-# builds on (both added only when missing), the layout, both themes and layout:quartz keys.
+# Installs the Quartz layout: its wb-* mods, the shared provider registry, bundled upstream
+# mods and the editor mods it builds on (both added only when missing), layout, themes and keys.
 # The frame is Quartz's own (wb-*); the other mods remain upstream-owned.
 #
 #   scripts/install-quartz.sh [--integrations none|chat|nvim|both]

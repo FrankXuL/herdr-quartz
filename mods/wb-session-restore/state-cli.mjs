@@ -16,6 +16,74 @@ const LAYOUT_DOC_ID = 2;
 
 export const statePath = (appHome) => path.join(appHome, STATE_RELATIVE_PATH);
 
+async function providerRecords(appHome, { resolveCommands = Boolean(appHome) } = {}) {
+  const appRoot = typeof appHome === "string" && appHome ? appHome : process.env.HERDR_APP_HOME;
+  const loaded = await providerModule("registry", appRoot);
+  if (!loaded || typeof loaded.loadProviderRegistry !== "function") return [];
+  if (resolveCommands && typeof loaded.providerStatuses === "function") {
+    return loaded.providerStatuses({ appHome: appRoot });
+  }
+  const records = loaded.loadProviderRegistry({ ...(appRoot ? { appHome: appRoot } : {}) });
+  if (!Array.isArray(records)) throw new TypeError("provider registry must return an array");
+  return records;
+}
+
+async function providerModule(name, appHome) {
+  const appRoot = typeof appHome === "string" && appHome ? appHome : process.env.HERDR_APP_HOME;
+  const candidates = [];
+  if (appRoot) candidates.push(path.join(appRoot, "data", "quartz", "providers", `${name}.mjs`));
+  candidates.push(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../runtime/providers", `${name}.mjs`));
+  for (const file of candidates) {
+    try { await fs.access(file); }
+    catch { continue; }
+    return import(pathToFileURL(file).href);
+  }
+  return null;
+}
+
+async function myflickerFileResume(pane, providerRegistry, appHome) {
+  const provider = pane?.agent ?? pane?.provider;
+  const record = Array.isArray(providerRegistry) ? providerRegistry.find((item) => item?.id === provider) : null;
+  const history = record?.history;
+  const source = typeof pane?.sessionFile === "string" ? pane.sessionFile : null;
+  const cwd = typeof pane?.cwd === "string" ? pane.cwd : null;
+  if (history?.driver !== "myflicker-jsonl" || !source || !cwd || !history.rootDir) return false;
+
+  const paths = await providerModule("history-paths", appHome);
+  if (typeof paths?.myflickerProjectDirs !== "function") return false;
+  const configHome = typeof history.envRoot === "string" ? process.env[history.envRoot] || null : null;
+  const projectDirs = paths.myflickerProjectDirs(cwd, {
+    home: os.homedir(),
+    configHome,
+    rootDir: history.rootDir,
+    alternateRootDirs: Array.isArray(history.alternateRootDirs) ? history.alternateRootDirs : [],
+  });
+  if (projectDirs.length < 2) return false;
+
+  let sourceFile;
+  let legacyProjectDir;
+  let nativeProjectDirs;
+  try {
+    [sourceFile, legacyProjectDir] = await Promise.all([
+      fs.realpath(source),
+      fs.realpath(projectDirs[0]),
+    ]);
+    nativeProjectDirs = await Promise.all(projectDirs.slice(1).map((directory) => fs.realpath(directory).catch(() => path.resolve(directory))));
+    if (!(await fs.stat(sourceFile)).isFile()) return false;
+  } catch {
+    return false;
+  }
+  return sourceFile.toLowerCase().endsWith(".jsonl")
+    && path.dirname(sourceFile) === legacyProjectDir
+    && !nativeProjectDirs.includes(legacyProjectDir);
+}
+
+function fileReferenceRegistry(registry) {
+  return registry.map((record) => record?.history?.driver === "myflicker-jsonl" && Array.isArray(record.tuiResumeArgs)
+    ? { ...record, tuiResumeArgs: record.tuiResumeArgs.map((part) => part.replaceAll("{id}", "{ref}")) }
+    : record);
+}
+
 async function readJson(file) {
   try { return JSON.parse(await fs.readFile(file, "utf8")); } catch { return null; }
 }
@@ -274,6 +342,10 @@ function parseJson(value, label) {
 
 export async function main(argv = process.argv.slice(2)) {
   const [operation, ...args] = argv;
+  if (operation === "providers") {
+    process.stdout.write(`${JSON.stringify(await providerRecords(args[0]))}\n`);
+    return;
+  }
   if (operation === "read") {
     const snapshot = await readWorkspaceState(args[0]);
     process.stdout.write(`${JSON.stringify(snapshot)}\n`);
@@ -296,6 +368,12 @@ export async function main(argv = process.argv.slice(2)) {
   if (operation === "command") {
     const pane = parseJson(args[0] ?? "", "pane");
     const options = args[1] ? parseJson(args[1], "options") : {};
+    if (!Array.isArray(options.providerRegistry)) {
+      options.providerRegistry = await providerRecords(options.appHome, { resolveCommands: Boolean(options.appHome) });
+    }
+    if (await myflickerFileResume(pane, options.providerRegistry, options.appHome)) {
+      options.providerRegistry = fileReferenceRegistry(options.providerRegistry);
+    }
     process.stdout.write(`${JSON.stringify(restoreCommand(pane, options))}\n`);
     return;
   }
@@ -305,7 +383,7 @@ export async function main(argv = process.argv.slice(2)) {
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return;
   }
-  throw new Error("usage: state-cli.mjs read <appHome> | write <appHome> <snapshot-json> | consume <appHome> <keys-json> | layout <appHome> | command <pane-json> [options-json] | tui-session <appHome> <provider> <terminal-json> <cwd> [label]");
+  throw new Error("usage: state-cli.mjs providers <appHome> | read <appHome> | write <appHome> <snapshot-json> | consume <appHome> <keys-json> | layout <appHome> | command <pane-json> [options-json] | tui-session <appHome> <provider> <terminal-json> <cwd> [label]");
 }
 
 const thisFile = fileURLToPath(import.meta.url);
