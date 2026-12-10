@@ -6,6 +6,7 @@
     "cmd-shift-e": "wb-tools.files",
     "cmd-shift-g": "wb-tools.git",
     "cmd-shift-f": "wb-titlebar.search-content",
+    "ctrl-shift-f": "mod.open:wb-omnisearch",
     "cmd-shift-p": "mod.open:wb-commands",
     "cmd-n": "wb-tabs.new_space",
     "cmd-b": "wb-tools.toggle-panel",

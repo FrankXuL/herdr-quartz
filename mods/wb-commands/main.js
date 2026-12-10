@@ -28,6 +28,7 @@ function commands() {
     ["Go to file…", "⌘P", search("files")],
     ["Go to line…", "⌃G", search("files", true), !file],
     ["Search in files", "⌘⇧F", search("content")],
+    ["Omni Search…", "⌃⇧F", () => run("mod.open", { name: "wb-omnisearch" })],
     ["Show Files", "⌘⇧E", view("view-explorer")],
     ["Show Git", "⌘⇧G", view("view-git")],
     ["Switch space…", "", popup("ide-spaces", 500, 470)],
