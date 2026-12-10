@@ -142,8 +142,8 @@ const cards = new Function(
 );
 
 test("the live agent phase and an expanded active agent keep long lists scrollable", () => {
-  const stepHandle = { name: "steps-scroll" };
-  const phaseHandle = { name: "phase-scroll" };
+  const phaseWellState = { top: 120, contentH: 600, follow: true, active: true };
+  const stepWellState = { top: 40, contentH: 600, follow: true, active: true };
   const agent = tool("research", 1000, "running", {
     detail: { type: "agent", description: "Inspect the parser", agentType: "explorer" },
   });
@@ -160,15 +160,21 @@ test("the live agent phase and an expanded active agent keep long lists scrollab
     t: { border: "#ddd", surface: "#fff", foreground: "#111", muted: "#777", dim: "#999", hover: "#eee", working: "#0a0", ansi1: "#f00", ansi2: "#0a0", blocked: "#aa0", accent: "#00f" },
     mono: "mono", expanded, full: new Map(), children, line: "#ddd", now: 2200, colW: 500,
     groupOpen: () => true, groupAnim: () => null, groupMeasured() {}, toggle() {},
-    groupScroll() { return phaseHandle; }, groupWheel() {},
-    agentStepsScroll() { return stepHandle; }, agentStepsWheel() {},
+    groupWell() { return phaseWellState; }, groupWellMeasured() {}, groupWheel() {},
+    agentStepsWell() { return stepWellState; }, agentStepsMeasured() {}, agentStepsWheel() {},
+    toolBodyWell() { return null; }, toolBodyMeasured() {}, toolBodyWheel() {},
   });
 
   const phase = cards.row({ id: "ap-research", kind: "group", items: [agent], agentPhase: true }, context(new Set()));
-  const phaseBody = allNodes(phase).find((node) => node._id === "agent-phase-body-ap-research");
-  assert.ok(phaseBody, "running agents render inside their own phase body");
-  assert.equal(phaseBody._props.max_h?.[0], 260);
-  assert.deepEqual(phaseBody._props.track_scroll, [phaseHandle]);
+  const phaseNodes = allNodes(phase);
+  const phaseWell = phaseNodes.find((node) => node._id === "agent-phase-ap-research-well");
+  const phaseBody = phaseNodes.find((node) => node._id === "agent-phase-body-ap-research");
+  assert.ok(phaseWell && phaseBody, "running agents render inside their own bounded phase well");
+  assert.equal(phaseWell._props.h?.[0], 260);
+  assert.ok("overflow_hidden" in phaseWell._props);
+  assert.ok("on_scroll_wheel" in phaseWell._props);
+  assert.deepEqual(phaseBody._props.top, [-120]);
+  assert.ok(phaseNodes.some((node) => node._id === "agent-phase-ap-research-thumb"));
   assert.ok(!allNodes(phase).find((node) => node._id === "agent-phase-ap-research").onClick,
     "the pinned phase has no fold control that can hide all failed or active agents");
   assert.match(allText(phase), /Inspect the parser/);
@@ -177,30 +183,38 @@ test("the live agent phase and an expanded active agent keep long lists scrollab
   assert.match(allText(phase), /1200ms/);
 
   const expanded = cards.row({ id: "ap-research", kind: "group", items: [agent], agentPhase: true }, context(new Set(["kids:research"])));
-  const stepBody = allNodes(expanded).find((node) => node._id === "agent-steps-research");
-  assert.ok(stepBody, "expanded active agents render all child steps");
-  assert.equal(stepBody._props.max_h?.[0], 260);
-  assert.deepEqual(stepBody._props.track_scroll, [stepHandle]);
+  const expandedNodes = allNodes(expanded);
+  const stepWell = expandedNodes.find((node) => node._id === "agent-steps-research-well");
+  const stepBody = expandedNodes.find((node) => node._id === "agent-steps-research");
+  assert.ok(stepWell && stepBody, "expanded active agents render all child steps inside a bounded well");
+  assert.equal(stepWell._props.h?.[0], 260);
+  assert.ok("overflow_hidden" in stepWell._props);
+  assert.deepEqual(stepBody._props.top, [-40]);
   assert.match(allText(expanded), /Read src\/parser\.js/);
   assert.match(allText(expanded), /Search parser callers/);
   assert.match(allText(expanded), /Read the newest file/, "the latest activity remains in the header while steps are expanded");
 });
 
 test("an expanded running ordinary work group is also bounded and follows its tail", () => {
-  const handle = { name: "work-group-scroll" };
+  const workWell = { top: 340, contentH: 600, follow: true, active: true };
   const context = {
     t: { border: "#ddd", surface: "#fff", foreground: "#111", muted: "#777", dim: "#999", hover: "#eee", working: "#0a0", ansi1: "#f00", ansi2: "#0a0", blocked: "#aa0", accent: "#00f" },
     mono: "mono", expanded: new Set(), full: new Map(), children: new Map(), line: "#ddd", now: 2200, colW: 500,
     groupOpen: () => true, groupAnim: () => null, groupMeasured() {}, toggle() {},
-    groupScroll() { return handle; }, groupWheel() {},
-    agentStepsScroll() { return null; }, agentStepsWheel() {},
+    groupWell() { return workWell; }, groupWellMeasured() {}, groupWheel() {},
+    agentStepsWell() { return null; }, agentStepsMeasured() {}, agentStepsWheel() {},
+    toolBodyWell() { return null; }, toolBodyMeasured() {}, toolBodyWheel() {},
   };
   const items = ["tool-a", "tool-b"].map((id) => ({ id, kind: "tool", name: "bash", title: id, status: "running", detail: { type: "generic" } }));
   const rendered = cards.row({ id: "g-long", kind: "group", items }, context);
-  const body = allNodes(rendered).find((node) => node._id === "grp-cards-g-long");
+  const nodes = allNodes(rendered);
+  const well = nodes.find((node) => node._id === "grp-g-long-well");
+  const body = nodes.find((node) => node._id === "grp-cards-g-long");
 
-  assert.equal(body._props.max_h?.[0], 260);
-  assert.deepEqual(body._props.track_scroll, [handle]);
+  assert.equal(well._props.h?.[0], 260);
+  assert.ok("overflow_hidden" in well._props);
+  assert.deepEqual(body._props.top, [-340]);
+  assert.ok(nodes.some((node) => node._id === "grp-g-long-thumb"));
 });
 
 test("latest activity follows the newest nested agent tool after it settles", () => {
@@ -267,25 +281,14 @@ test("the live host collab status wins over wait-tool args for a multi-receiver 
 });
 
 test("agent phase and step lists follow new tail items until the person scrolls up", () => {
-  const handles = [];
-  const FakeScrollHandle = { new: () => {
-    const handle = {
-      y: 0, contentHeight: 600, viewportHeight: 260, calls: [], released: false,
-      offset() { return { y: this.y }; }, content_size() { return { height: this.contentHeight }; },
-      viewport_size() { return { height: this.viewportHeight }; },
-      scroll_to_item(index) { this.calls.push(index); }, release() { this.released = true; return true; },
-    };
-    handles.push(handle);
-    return handle;
-  } };
-  const isAtBottom = new Function(`${extractFunction(mainSource, "scrollAtBottom")}; return scrollAtBottom;`)();
-  const ScrollHarness = new Function("ScrollHandle", "scrollAtBottom", "defaultOpen", `return class {\n${[
-    "syncAgentScrolls", "trackedScroll", "scrollWheel", "pruneScrolls",
-  ].map((name) => extractMethod(mainSource, name)).join("\n")}\n};`)(FakeScrollHandle, isAtBottom, defaultOpen);
+  const ScrollHarness = new Function("uiScale", "defaultOpen", `return class {\n${[
+    "syncAgentScrolls", "wellState", "wellMeasured", "wellWheel", "pruneScrolls",
+  ].map((name) => extractMethod(mainSource, name)).join("\n")}\n};`)(() => 1, defaultOpen);
   const chat = new ScrollHarness();
   chat.groupScrolls = new Map();
   chat.agentStepsScrolls = new Map();
   chat.groups = new Map();
+  chat.groupMeasured = () => {};
   chat.expanded = new Set(["kids:agent"]);
   chat.store = { items: [{ id: "agent", kind: "tool", status: "running", detail: { type: "agent" } }] };
   chat.chatRows = () => [{
@@ -299,36 +302,46 @@ test("agent phase and step lists follow new tail items until the person scrolls 
   let stopped = 0, notified = 0;
   const cx = { stop_propagation() { stopped++; }, notify() { notified++; } };
 
-  chat.trackedScroll(chat.groupScrolls, "phase", 25);
-  // At the very top there is no room upward: the wheel passes through to the
-  // timeline outside, and tail following is left alone.
-  assert.equal(chat.scrollWheel(chat.groupScrolls, "phase", { delta: { y: 20 } }, cx), false,
-    "a wheel at the top edge is not consumed by the live window");
-  assert.equal(stopped, 0, "the top edge does not stop propagation");
-  handles[0].y = 120;
-  assert.equal(chat.scrollWheel(chat.groupScrolls, "phase", { delta: { y: 20 } }, cx), true,
+  // Measured at 600px with active tail follow: jumps to bottom (340px).
+  chat.wellMeasured(chat.groupScrolls, "phase", 600, 260, cx, { onGroup: "phase" });
+  assert.equal(chat.wellState(chat.groupScrolls, "phase").top, 340);
+
+  // At the bottom edge scrolling further down passes through to the outer timeline.
+  assert.equal(chat.wellWheel(chat.groupScrolls, "phase", { delta: { y: -20 } }, 260, cx), false,
+    "a wheel at the bottom edge passes through");
+  assert.equal(stopped, 0, "the bottom edge does not stop propagation");
+
+  // Scrolling up moves offset upward, pauses tail following, and stops propagation.
+  assert.equal(chat.wellWheel(chat.groupScrolls, "phase", { delta: { y: 40 } }, 260, cx), true,
     "with room above the live window takes the wheel");
   assert.equal(stopped, 1, "a consuming wheel stops reaching the outer timeline");
-  chat.trackedScroll(chat.groupScrolls, "phase", 26);
-  chat.scrollWheel(chat.groupScrolls, "phase", { delta: { y: -20 } }, cx);
-  chat.trackedScroll(chat.groupScrolls, "phase", 26);
-  assert.deepEqual(handles[0].calls, [24], "scrolling down in the middle never jumps directly to the tail");
+  assert.equal(chat.groupScrolls.get("phase").top, 300);
+  assert.equal(chat.groupScrolls.get("phase").follow, false);
 
-  handles[0].y = 340;
-  assert.equal(chat.scrollWheel(chat.groupScrolls, "phase", { delta: { y: -20 } }, cx), false,
-    "a wheel at the bottom edge passes through");
-  assert.equal(stopped, 2, "the bottom edge does not stop propagation");
-  chat.trackedScroll(chat.groupScrolls, "phase", 26);
-  chat.trackedScroll(chat.agentStepsScrolls, "agent", 3);
-  handles[1].y = 40;
-  chat.scrollWheel(chat.agentStepsScrolls, "agent", { delta: { y: 20 } }, cx);
-  chat.trackedScroll(chat.agentStepsScrolls, "agent", 4);
+  // New content grows while scrolled up: stays near 300 instead of jumping to tail.
+  chat.wellMeasured(chat.groupScrolls, "phase", 700, 260, cx);
+  assert.equal(chat.groupScrolls.get("phase").top, 300);
+
+  // Scrolling back down to the new bottom (440) resumes tail following.
+  chat.wellWheel(chat.groupScrolls, "phase", { delta: { y: -140 } }, 260, cx);
+  assert.equal(chat.groupScrolls.get("phase").top, 440);
+  assert.equal(chat.groupScrolls.get("phase").follow, true);
+
+  // Top edge passes upward wheels through.
+  chat.groupScrolls.get("phase").top = 0;
+  assert.equal(chat.wellWheel(chat.groupScrolls, "phase", { delta: { y: 20 } }, 260, cx), false,
+    "a wheel at the top edge is not consumed by the live window");
+
+  // Expanded agent steps pause follow on upward wheel too.
+  chat.wellMeasured(chat.agentStepsScrolls, "agent", 500, 260, cx);
+  assert.equal(chat.agentStepsScrolls.get("agent").top, 240);
+  chat.wellWheel(chat.agentStepsScrolls, "agent", { delta: { y: 50 } }, 260, cx);
+  assert.equal(chat.agentStepsScrolls.get("agent").follow, false);
+  chat.wellMeasured(chat.agentStepsScrolls, "agent", 620, 260, cx);
+  assert.equal(chat.agentStepsScrolls.get("agent").top, 190);
+
   chat.pruneScrolls(chat.groupScrolls, new Set());
   chat.pruneScrolls(chat.agentStepsScrolls, new Set());
-
-  assert.deepEqual(handles[0].calls, [24, 25], "reaching the bottom resumes tail following");
-  assert.deepEqual(handles[1].calls, [2], "expanded steps pause after an upward scroll");
-  assert.ok(notified > 0, "a room change asks the view to redraw its fading edges");
-  assert.equal(handles.every((handle) => handle.released), true, "settled or hidden scroll handles are released");
+  assert.ok(notified > 0, "scroll movement asks the view to redraw");
   assert.equal(chat.groupScrolls.size + chat.agentStepsScrolls.size, 0);
 });

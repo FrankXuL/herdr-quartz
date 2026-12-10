@@ -116,7 +116,9 @@ const cards = new Function(
 const context = (extra = {}) => ({
   t: theme, mono: "mono", expanded: new Set(), full: new Map(), children: new Map(), colW: 620, now: 5_000, cwd: "/repo",
   hover: null, groupOpen: () => true, groupAnim: () => null, groupMeasured() {}, toggle() {},
-  groupScroll: () => null, groupWheel() {}, agentStepsScroll: () => null, agentStepsWheel() {},
+  groupWell: () => null, groupWellMeasured() {}, groupWheel() {},
+  agentStepsWell: () => null, agentStepsMeasured() {}, agentStepsWheel() {},
+  toolBodyWell: () => null, toolBodyMeasured() {}, toolBodyWheel() {},
   openFile() {}, modelName: (m) => String(m), showCost: true, ...extra,
 });
 
@@ -259,9 +261,9 @@ const scrollHandle = (y, content = 600, viewport = 260) => ({
 test("a live scroll window fades only the edges that still have content behind them", () => {
   const items = Array.from({ length: 20 }, (_, i) => toolItem(`live-${i}`, { type: "bash", command: `cmd ${i}` }, { status: "running" }));
   const render = (y, fade = true) => {
-    const handle = scrollHandle(y);
+    const wellState = { top: y, contentH: 600, follow: false, active: true };
     const c = context({
-      groupOpen: () => true, groupScroll: () => handle,
+      groupOpen: () => true, groupWell: () => wellState,
       fade: fade ? () => fakeElement() : undefined,
       expanded: new Set(),
     });
@@ -286,17 +288,6 @@ test("a live scroll window fades only the edges that still have content behind t
 
 const mainSource = await readFile(new URL("../mods/chat/main.js", import.meta.url), "utf8");
 
-function extractFunction(source, name) {
-  const start = source.indexOf(`function ${name}(`);
-  assert.ok(start >= 0, `${name} must exist in mods/chat/main.js`);
-  let depth = 0;
-  for (let i = source.indexOf("{", start); i < source.length; i++) {
-    if (source[i] === "{") depth++;
-    else if (source[i] === "}" && --depth === 0) return source.slice(start, i + 1);
-  }
-  assert.fail(`${name} must be a complete function`);
-}
-
 function extractMethod(source, name) {
   const start = source.indexOf(`  ${name}(`);
   assert.ok(start >= 0, `${name} must exist in mods/chat/main.js`);
@@ -309,25 +300,27 @@ function extractMethod(source, name) {
 }
 
 test("a live window only takes the wheel while it has room, else it passes the gesture outside", () => {
-  const isAtBottom = new Function(`${extractFunction(mainSource, "scrollAtBottom")}; return scrollAtBottom;`)();
-  const Wheel = new Function("scrollAtBottom", `return class {\n${extractMethod(mainSource, "scrollWheel")}\n};`)(isAtBottom);
+  const Wheel = new Function("uiScale", `return class {\n${extractMethod(mainSource, "wellWheel")}\n};`)(() => 1);
   const chat = new Wheel();
   const map = new Map();
-  map.set("phase", { handle: scrollHandle(0), follow: true, count: 0 });
+  map.set("phase", { top: 0, contentH: 600, follow: true, active: true });
   let stopped = 0;
   const cx = { stop_propagation() { stopped++; }, notify() {} };
 
-  assert.equal(chat.scrollWheel(map, "phase", { delta: { y: 20 } }, cx), false, "top edge: nothing to consume");
+  assert.equal(chat.wellWheel(map, "phase", { delta: { y: 20 } }, 260, cx), false, "top edge: nothing to consume");
   assert.equal(stopped, 0, "top edge passes through to the outer timeline");
 
-  map.get("phase").handle = scrollHandle(120);
-  assert.equal(chat.scrollWheel(map, "phase", { delta: { y: 20 } }, cx), true);
+  map.get("phase").top = 120;
+  assert.equal(chat.wellWheel(map, "phase", { delta: { y: 20 } }, 260, cx), true);
   assert.equal(stopped, 1);
+  assert.equal(map.get("phase").top, 100);
   assert.equal(map.get("phase").follow, false, "scrolling up with room pauses tail following");
 
-  map.get("phase").handle = scrollHandle(340);
-  assert.equal(chat.scrollWheel(map, "phase", { delta: { y: -20 } }, cx), false, "bottom edge passes through");
+  assert.equal(chat.wellWheel(map, "phase", { delta: { y: -240 } }, 260, cx), true);
+  assert.equal(map.get("phase").top, 340);
   assert.equal(map.get("phase").follow, true, "reaching the bottom resumes tail following");
+
+  assert.equal(chat.wellWheel(map, "phase", { delta: { y: -20 } }, 260, cx), false, "bottom edge passes through");
 });
 
 // ── milestones and the Tasks panel ─────────────────────────────────────────
@@ -360,37 +353,20 @@ test("the Tasks panel owns a capsule progress and a bounded step well", () => {
   assert.match(allText(el), /Run the tests/);
 });
 
-test("scroll handles for active and settled expanded containers are synced outside render and never created in trackedScroll", () => {
+test("scroll wells avoid ScrollHandle.new(), stay bounded for settled items, and scroll cleanly via wheel", () => {
+  assert.equal(mainSource.includes("ScrollHandle.new"), false, "chat mod uses controlled JS scroll wells instead of GPUI ScrollHandle");
   const extract = (name) => extractMethod(mainSource, name);
-  const isAtBottom = new Function(`${extractFunction(mainSource, "scrollAtBottom")}; return scrollAtBottom;`)();
-  let inRender = false;
-  let created = 0;
-  let released = 0;
-  const fakeScroll = {
-    new() {
-      if (inRender) throw new Error("ScrollHandle.new() cannot run during render");
-      created += 1;
-      const handle = {
-        scrolledTo: [],
-        offset: () => ({ y: 0 }),
-        content_size: () => ({ height: 600 }),
-        viewport_size: () => ({ height: 260 }),
-        scroll_to_item(index) { handle.scrolledTo.push(index); },
-        release() { released += 1; return true; },
-      };
-      return handle;
-    },
-  };
   const Host = new Function(
-    "ScrollHandle", "scrollAtBottom", "defaultOpen",
-    `return class {\n${extract("trackedScroll")}\n${extract("scrollWheel")}\n${extract("pruneScrolls")}\n${extract("syncAgentScrolls")}\n};`,
-  )(fakeScroll, isAtBottom, defaultOpen);
+    "uiScale", "defaultOpen",
+    `return class {\n${extract("wellState")}\n${extract("wellMeasured")}\n${extract("wellWheel")}\n${extract("pruneScrolls")}\n${extract("syncAgentScrolls")}\n};`,
+  )(() => 1, defaultOpen);
   const host = new Host();
   host.groups = new Map([["g-work", true]]);
   host.expanded = new Set(["kids:agent-run", "t-run"]);
   host.groupScrolls = new Map();
   host.agentStepsScrolls = new Map();
   host.toolBodyScrolls = new Map();
+  host.groupMeasured = () => {};
   const runningTool = toolItem("t-run", { type: "bash", command: "make" }, { status: "running" });
   const runningAgent = toolItem("agent-run", { type: "agent", description: "Search" }, { status: "running" });
   let rows = [
@@ -401,41 +377,38 @@ test("scroll handles for active and settled expanded containers are synced outsi
   host.chatRows = () => rows;
 
   host.syncAgentScrolls();
-  assert.equal(created, 4, "non-render sync allocates handles for active group, agent phase, expanded agent steps, and expanded tool body");
   assert.equal(host.groupScrolls.get("g-work").active, true);
   assert.equal(host.groupScrolls.get("g-work").follow, true);
   assert.equal(host.toolBodyScrolls.get("t-run").active, false);
   assert.equal(host.toolBodyScrolls.get("t-run").follow, false);
 
-  inRender = true;
-  const workHandle = host.trackedScroll(host.groupScrolls, "g-work", 2);
-  assert.deepEqual(workHandle.scrolledTo, [1], "active group follows its tail");
-  assert.ok(host.trackedScroll(host.groupScrolls, "g-agents", 1));
-  assert.ok(host.trackedScroll(host.agentStepsScrolls, "agent-run", 1));
-  const toolHandle = host.trackedScroll(host.toolBodyScrolls, "t-run", 0);
-  assert.deepEqual(toolHandle.scrolledTo, [], "tool body never auto-scrolls");
-  assert.equal(host.trackedScroll(host.groupScrolls, "missing-group", 1), null, "missing handle returns null instead of calling ScrollHandle.new()");
-  assert.equal(created, 4);
-  inRender = false;
+  const cx = { stopped: 0, notified: 0, stop_propagation() { this.stopped++; }, notify() { this.notified++; } };
+  host.wellMeasured(host.groupScrolls, "g-work", 600, 260, cx, { onGroup: "g-work" });
+  assert.equal(host.wellState(host.groupScrolls, "g-work").top, 340, "active group auto-scrolls to tail after measurement");
+  host.wellMeasured(host.toolBodyScrolls, "t-run", 700, 320, cx);
+  assert.equal(host.wellState(host.toolBodyScrolls, "t-run").top, 0, "tool body starts at top and never auto-scrolls");
+
+  // Scrolling down on settled tool body moves offset and consumes event; boundary tick passes through.
+  assert.equal(host.wellWheel(host.toolBodyScrolls, "t-run", { delta: { y: -80 } }, 320, cx), true);
+  assert.equal(host.toolBodyScrolls.get("t-run").top, 80);
+  assert.equal(cx.stopped, 1);
 
   runningTool.status = "done";
   runningAgent.status = "done";
   host.syncAgentScrolls();
-  assert.equal(released, 0, "handles stay alive after settling while still expanded");
   assert.equal(host.groupScrolls.get("g-work").active, false);
   assert.equal(host.groupScrolls.get("g-work").follow, false);
   assert.equal(host.agentStepsScrolls.get("agent-run").active, false);
   assert.equal(host.agentStepsScrolls.get("agent-run").follow, false);
 
-  inRender = true;
-  host.trackedScroll(host.groupScrolls, "g-work", 3);
-  host.trackedScroll(host.agentStepsScrolls, "agent-run", 3);
-  assert.deepEqual(workHandle.scrolledTo, [1], "settled group stops auto-jumping to tail");
-  inRender = false;
+  // Settled growth keeps current scroll position instead of jumping to bottom.
+  host.groupScrolls.get("g-work").top = 40;
+  host.wellMeasured(host.groupScrolls, "g-work", 720, 260, cx);
+  assert.equal(host.groupScrolls.get("g-work").top, 40);
 
-  // Settled wheel reaches bottom -> does not re-enable tail follow.
-  host.groupScrolls.get("g-work").handle.offset = () => ({ y: 340 });
-  host.scrollWheel(host.groupScrolls, "g-work", { delta: { y: -20 } }, { stop_propagation() {}, notify() {} });
+  // Scrolling to settled bottom never re-enables tail-follow.
+  host.wellWheel(host.groupScrolls, "g-work", { delta: { y: -500 } }, 260, cx);
+  assert.equal(host.groupScrolls.get("g-work").top, 460);
   assert.equal(host.groupScrolls.get("g-work").follow, false);
 
   host.groups.set("g-work", false);
@@ -443,37 +416,31 @@ test("scroll handles for active and settled expanded containers are synced outsi
   host.expanded.delete("t-run");
   rows = [{ id: "g-work", kind: "group", items: [runningTool] }];
   host.syncAgentScrolls();
-  assert.equal(released, 4, "closing or collapsing releases all handles outside render");
   assert.equal(host.groupScrolls.size, 0);
   assert.equal(host.agentStepsScrolls.size, 0);
   assert.equal(host.toolBodyScrolls.size, 0);
-
-  const renderBody = extract("renderChat");
-  assert.equal(renderBody.includes("pruneAgentScrolls"), false, "renderChat must not prune or mutate scroll handles");
-  assert.equal(renderBody.includes("syncAgentScrolls"), false, "renderChat must not sync scroll handles during render");
 });
 
-test("settled expanded groups, agent cards, and tool details stay bounded with scrollbars", () => {
+test("settled expanded groups, agent cards, and tool details render bounded absolute-offset wells", () => {
   const items = Array.from({ length: 12 }, (_, i) => toolItem(`done-${i}`, { type: "bash", command: `cmd ${i}` }, { status: "done", output: "out" }));
-  const groupHandle = scrollHandle(100);
   const groupEl = cards.row({ id: "g-done", kind: "group", items }, context({
     groupOpen: () => true,
-    groupScroll: () => groupHandle,
+    groupWell: () => ({ top: 100, contentH: 600, follow: false, active: false }),
     fade: () => fakeElement(),
   }));
   const groupNodes = allNodes(groupEl);
+  const groupWell = groupNodes.find((node) => node._id === "grp-g-done-well");
   const groupScroller = groupNodes.find((node) => node._id === "grp-cards-g-done");
-  const groupWrapper = groupNodes.find((node) => node._children?.includes(groupScroller));
-  assert.equal(groupScroller._props.max_h?.[0], 260, "settled expanded work group stays capped at 260 px");
-  assert.ok("overflow_y_scrollbar" in groupScroller._props, "settled work group exposes a scrollbar");
-  assert.equal("on_scroll_wheel" in groupScroller._props, false, "scrollable container keeps GPUI native wheel path clear");
-  assert.ok("on_scroll_wheel" in groupWrapper._props, "parent wrapper catches boundary wheel pass-through");
-  assert.ok(groupScroller._children.every((child) => "flex_none" in child._props), "items inside bounded flex column cannot shrink");
-  assert.deepEqual(groupScroller._props.track_scroll, [groupHandle]);
+  assert.equal(groupWell._props.h?.[0], 260, "settled expanded work group stays capped at 260 px");
+  assert.ok("overflow_hidden" in groupWell._props);
+  assert.ok("on_scroll_wheel" in groupWell._props);
+  assert.deepEqual(groupScroller._props.top, [-100]);
+  assert.ok(groupNodes.some((node) => node._id === "grp-g-done-thumb"), "scrollable well draws a thumb");
   assert.ok(groupNodes.some((node) => node._id === "grp-g-done-fade-top"));
+  assert.ok(groupNodes.some((node) => node._id === "grp-g-done-fade-bottom"));
+  assert.ok(groupScroller._children.every((child) => "flex_none" in child._props), "items inside bounded column keep flex_none");
 
   const agent = toolItem("agent-settled", { type: "agent", description: "Audit" }, { status: "done" });
-  const stepHandle = scrollHandle(0);
   const children = new Map([[agent.id, [
     { id: "s1", kind: "tool", status: "done", detail: { type: "bash", command: "ls" }, title: "List" },
     { id: "s-final", kind: "assistant", text: "Finished clean." },
@@ -481,41 +448,28 @@ test("settled expanded groups, agent cards, and tool details stay bounded with s
   const agentEl = cards.row({ id: agent.id, kind: "item", item: agent }, context({
     children,
     expanded: new Set([`kids:${agent.id}`]),
-    agentStepsScroll: () => stepHandle,
+    agentStepsWell: () => ({ top: 30, contentH: 520, follow: false, active: false }),
   }));
   const agentNodes = allNodes(agentEl);
+  const stepsWell = agentNodes.find((node) => node._id === `agent-steps-${agent.id}-well`);
   const stepsScroller = agentNodes.find((node) => node._id === `agent-steps-${agent.id}`);
-  const stepsWrapper = agentNodes.find((node) => node._children?.includes(stepsScroller));
-  assert.equal(stepsScroller._props.max_h?.[0], 260, "settled expanded agent steps stay capped at 260 px");
-  assert.ok("overflow_y_scrollbar" in stepsScroller._props);
-  assert.equal("on_scroll_wheel" in stepsScroller._props, false);
-  assert.ok("on_scroll_wheel" in stepsWrapper._props);
-  assert.deepEqual(stepsScroller._props.track_scroll, [stepHandle]);
-  assert.doesNotMatch(allText(stepsScroller), /Finished clean\./, "conclusion remains outside the bounded step scroller");
+  assert.equal(stepsWell._props.h?.[0], 260, "settled expanded agent steps stay capped at 260 px");
+  assert.ok("overflow_hidden" in stepsWell._props);
+  assert.ok("on_scroll_wheel" in stepsWell._props);
+  assert.deepEqual(stepsScroller._props.top, [-30]);
+  assert.doesNotMatch(allText(stepsScroller), /Finished clean\./, "conclusion remains outside the bounded step well");
   assert.match(allText(agentEl), /Conclusion/);
 
-  const phaseEl = cards.row({ id: "ap-done", kind: "group", agentPhase: true, items: [agent] }, context({
-    groupScroll: () => stepHandle,
-  }));
-  const phaseNodes = allNodes(phaseEl);
-  const phaseScroller = phaseNodes.find((node) => node._id === "agent-phase-body-ap-done");
-  const phaseWrapper = phaseNodes.find((node) => node._children?.includes(phaseScroller));
-  assert.equal(phaseScroller._props.max_h?.[0], 260);
-  assert.equal("on_scroll_wheel" in phaseScroller._props, false);
-  assert.ok("on_scroll_wheel" in phaseWrapper._props);
-
   const detailItem = toolItem("bash-detail", { type: "bash", command: "cat log" }, { status: "done", output: "line\n".repeat(40) });
-  const detailHandle = scrollHandle(0);
   const detailEl = cards.row({ id: detailItem.id, kind: "item", item: detailItem }, context({
     expanded: new Set([detailItem.id]),
-    toolBodyScroll: () => detailHandle,
+    toolBodyWell: () => ({ top: 20, contentH: 640, follow: false, active: false }),
   }));
   const detailNodes = allNodes(detailEl);
+  const detailWell = detailNodes.find((node) => node._id === `tool-body-${detailItem.id}-well`);
   const detailBox = detailNodes.find((node) => node._id === `tool-body-${detailItem.id}`);
-  const detailWrapper = detailNodes.find((node) => node._children?.includes(detailBox));
-  assert.equal(detailBox._props.max_h?.[0], 320, "expanded tool detail stays capped at 320 px");
-  assert.ok("overflow_y_scrollbar" in detailBox._props);
-  assert.equal("on_scroll_wheel" in detailBox._props, false);
-  assert.ok("on_scroll_wheel" in detailWrapper._props);
-  assert.deepEqual(detailBox._props.track_scroll, [detailHandle]);
+  assert.equal(detailWell._props.h?.[0], 320, "expanded tool detail stays capped at 320 px");
+  assert.ok("overflow_hidden" in detailWell._props);
+  assert.ok("on_scroll_wheel" in detailWell._props);
+  assert.deepEqual(detailBox._props.top, [-20]);
 });

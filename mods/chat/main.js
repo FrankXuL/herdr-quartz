@@ -27,7 +27,7 @@
 
 import { View, div, Background, PathBuilder } from "gpui-kit";
 import { fps_monitor } from "gpui-fps";
-import { v_flex, h_flex, Popup, InputState, Input, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, Popup, InputState, Input } from "gpui-base";
 import { agents, appHome, closeOverlay, focused, hc, home, nextCommand, notify, openOverlay, panes, props, readTextFile, run, settings, setShared, shared, spaces, terminals, theme, updates, window as appWindow, writeTextFile } from "herdr";
 import * as fs from "fs/promises";
 import { modPanes, readDoc } from "./place.js";
@@ -97,13 +97,6 @@ function delegationSidecarIo(dir) {
 }
 
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
-
-function scrollAtBottom(handle) {
-  const offset = handle.offset();
-  const content = handle.content_size();
-  const viewport = handle.viewport_size();
-  return offset.y + viewport.height >= content.height - 1;
-}
 
 // A unit rectangle (percentage coordinates stretch to the parent box), filled
 // with a Background gradient: the live windows' fading edges.
@@ -227,9 +220,9 @@ export default class HerdrChat extends View {
     this.groups = new Map(); // work group id → open (the person's choice)
     this.groupAnims = new Map(); // work group id → {target, step, h} while it slides
     this.groupH = new Map(); // work group id → its cards' natural height (layout px)
-    this.groupScrolls = new Map(); // work-group/agent-phase id → {handle, follow, active, count}
-    this.agentStepsScrolls = new Map(); // agent item id → {handle, follow, active, count}
-    this.toolBodyScrolls = new Map(); // expanded tool item id → {handle, follow, active, count}
+    this.groupScrolls = new Map(); // work-group/agent-phase id → {top, contentH, follow, active}
+    this.agentStepsScrolls = new Map(); // agent item id → {top, contentH, follow, active}
+    this.toolBodyScrolls = new Map(); // expanded tool item id → {top, contentH, follow, active}
     this.codeViews = new Map();
     this.codeSel = new Map(); // code block key → its CodeView (codeview.js registers itself): the E2E's chat.codesel // "<item>:<block>" → {entity, props}: finished code blocks (codeview.js)
     this.uid = `v${++VIEWS}`;
@@ -2592,9 +2585,9 @@ export default class HerdrChat extends View {
     this.contextPublisher?.close();
     owners.delete(this.uid);
     this.delegation?.close();
-    this.pruneScrolls(this.groupScrolls, new Set());
-    this.pruneScrolls(this.agentStepsScrolls, new Set());
-    this.pruneScrolls(this.toolBodyScrolls, new Set());
+    this.groupScrolls.clear();
+    this.agentStepsScrolls.clear();
+    this.toolBodyScrolls.clear();
     // A sub-agent's host is its parent's: closing its peek or its tab leaves it running.
     if (this.sub || this.conn.hostTerminal()?.parent) {
       this.conn?.close();
@@ -2836,52 +2829,52 @@ export default class HerdrChat extends View {
     return { text: "Working", since: null };
   }
 
-  trackedScroll(map, id, count) {
-    const state = map.get(id);
-    if (!state) return null;
-    state.count = count;
-    if (state.active !== false) {
-      const y = state.handle.offset()?.y ?? 0;
-      const atBottom = scrollAtBottom(state.handle);
-      if (state.follow && state.lastY != null && y < state.lastY - 1 && !atBottom) state.follow = false;
-      else if (!state.follow && atBottom) state.follow = true;
-      if (state.follow && count) state.handle.scroll_to_item(count - 1);
-      state.lastY = y;
-    }
-    return state.handle;
+  wellState(map, id) {
+    return map.get(id) ?? null;
   }
 
-  // A live window only takes the wheel while it still has room that way: at its
-  // top or bottom the event passes through to the timeline outside it, and the
-  // fading edges are re-decided only when that room actually changes.
-  scrollWheel(map, id, event, cx) {
+  wellMeasured(map, id, pt, maxH, cx, opts) {
+    const onGroup = opts?.onGroup ?? null;
+    const h = pt / uiScale();
+    if (onGroup) this.groupMeasured(onGroup, Math.min(pt, maxH * uiScale()), cx);
     const state = map.get(id);
-    if (!state) return false;
-    const dy = event?.delta?.y ?? 0;
-    if (!dy) return false;
-    const atTop = (state.handle.offset()?.y ?? 0) <= 0.5;
-    const atBottom = scrollAtBottom(state.handle);
-    const roomChanged = state.top !== !atTop || state.bottom !== !atBottom;
-    if (roomChanged) {
-      state.top = !atTop;
-      state.bottom = !atBottom;
+    if (!state) return;
+    const prevH = state.contentH;
+    const prevTop = state.top ?? 0;
+    state.contentH = h;
+    const maxTop = Math.max(0, h - maxH);
+    if (state.active && state.follow) state.top = maxTop;
+    else state.top = Math.max(0, Math.min(maxTop, prevTop));
+    if (prevH == null || Math.abs(prevH - h) >= 0.5 || Math.abs(state.top - prevTop) >= 0.5) {
       cx?.notify?.();
     }
-    // A wheel that would leave the window is passed through to the timeline
-    // outside; one with room is taken, and tail following follows the gesture.
-    let consume;
-    if (dy > 0) {
-      consume = !atTop;
-      if (consume) state.follow = false;
-    } else if (atBottom) {
-      consume = false;
-      if (state.active !== false) state.follow = true;
-    } else {
-      consume = true;
-      state.follow = false;
+  }
+
+  // A scroll well only takes the wheel while it still has room that way: at its
+  // top or bottom the event passes through to the timeline (or outer well).
+  wellWheel(map, id, event, maxH, cx) {
+    const state = map.get(id);
+    if (!state || !Number.isFinite(state.contentH)) return false;
+    const maxTop = Math.max(0, state.contentH - maxH);
+    if (maxTop <= 0.5) return false;
+    const rawDy = event?.delta?.y ?? 0;
+    if (!rawDy) return false;
+    const scale = typeof uiScale === "function" ? uiScale() : 1;
+    const dy = rawDy / scale;
+    const before = state.top ?? 0;
+    const next = Math.max(0, Math.min(maxTop, before - dy));
+    const moved = Math.abs(next - before) > 0.01;
+    if (!moved) {
+      if (rawDy < 0 && state.active !== false && before >= maxTop - 0.5) state.follow = true;
+      return false;
     }
-    if (consume) cx?.stop_propagation?.();
-    return consume;
+    state.top = next;
+    if (rawDy > 0) state.follow = false;
+    else if (state.active !== false && next >= maxTop - 0.5) state.follow = true;
+    else state.follow = false;
+    cx?.stop_propagation?.();
+    cx?.notify?.();
+    return true;
   }
 
   // A soft background→transparent band for a live window's edge. The paint is
@@ -2893,10 +2886,8 @@ export default class HerdrChat extends View {
   }
 
   pruneScrolls(map, keep) {
-    for (const [id, state] of map) {
-      if (keep.has(id)) continue;
-      state.handle?.release?.();
-      map.delete(id);
+    for (const id of map.keys()) {
+      if (!keep.has(id)) map.delete(id);
     }
   }
 
@@ -2925,7 +2916,7 @@ export default class HerdrChat extends View {
       for (const [id, active] of targets) {
         const existing = map.get(id);
         if (!existing) {
-          map.set(id, { handle: ScrollHandle.new(), follow: active, active, count: 0 });
+          map.set(id, { top: 0, contentH: null, follow: active, active });
         } else {
           if (existing.active && !active) existing.follow = false;
           existing.active = active;
@@ -3045,12 +3036,15 @@ export default class HerdrChat extends View {
       promoteDelegation: (id, cx) => this.promoteDelegation(id, cx),
       quoteReply: (it, cx) => this.quoteReply(it, cx), quoteDelegation: (run, cx) => this.quoteDelegation(run, cx),
       groupAnim: (id) => this.groupAnims.get(id) ?? null, groupMeasured: (id, h, cx) => this.groupMeasured(id, h, cx),
-      groupScroll: (id, count) => this.trackedScroll(this.groupScrolls, id, count),
-      groupWheel: (id, event, cx) => this.scrollWheel(this.groupScrolls, id, event, cx),
-      agentStepsScroll: (id, count) => this.trackedScroll(this.agentStepsScrolls, id, count),
-      agentStepsWheel: (id, event, cx) => this.scrollWheel(this.agentStepsScrolls, id, event, cx),
-      toolBodyScroll: (id) => this.trackedScroll(this.toolBodyScrolls, id, 0),
-      toolBodyWheel: (id, event, cx) => this.scrollWheel(this.toolBodyScrolls, id, event, cx),
+      groupWell: (id) => this.wellState(this.groupScrolls, id),
+      groupWellMeasured: (id, pt, maxH, cx) => this.wellMeasured(this.groupScrolls, id, pt, maxH, cx, { onGroup: id }),
+      groupWheel: (id, event, maxH, cx) => this.wellWheel(this.groupScrolls, id, event, maxH, cx),
+      agentStepsWell: (id) => this.wellState(this.agentStepsScrolls, id),
+      agentStepsMeasured: (id, pt, maxH, cx) => this.wellMeasured(this.agentStepsScrolls, id, pt, maxH, cx),
+      agentStepsWheel: (id, event, maxH, cx) => this.wellWheel(this.agentStepsScrolls, id, event, maxH, cx),
+      toolBodyWell: (id) => this.wellState(this.toolBodyScrolls, id),
+      toolBodyMeasured: (id, pt, maxH, cx) => this.wellMeasured(this.toolBodyScrolls, id, pt, maxH, cx),
+      toolBodyWheel: (id, event, maxH, cx) => this.wellWheel(this.toolBodyScrolls, id, event, maxH, cx),
       modelName: (m) => this.modelName(m), showCost: this.caps()?.cost !== false,
       children: this.children, color: (fg) => (fg?.startsWith("#") ? fg : theme()[fg] ?? null),
     };

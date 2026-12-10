@@ -65,20 +65,6 @@ function breathe(el, running) {
   return running ? el.loop("opacity", { from: 0.55, to: 1, period: 1400 }) : el;
 }
 
-// How much room a scroll handle has left on each side, from the last layout.
-function scrollRoom(handle) {
-  if (!handle) return { up: false, down: false };
-  try {
-    const offset = handle.offset() ?? { y: 0 };
-    const content = handle.content_size() ?? { height: 0 };
-    const viewport = handle.viewport_size() ?? { height: 0 };
-    const y = offset.y ?? 0;
-    return { up: y > 0.5, down: y + (viewport.height ?? 0) < (content.height ?? 0) - 0.5 };
-  } catch {
-    return { up: false, down: false };
-  }
-}
-
 // A background→transparent gradient strip, painted with the real GPUI
 // Background.linear_gradient through the render context. Never binds a pointer
 // handler, so it cannot eat a click or a wheel.
@@ -89,18 +75,33 @@ function fadeBar(c, id, angle) {
   return el ? el.id(id).absolute().left(0).right(0).h(18) : null;
 }
 
-// A live scroll window: the body plus top/bottom fades, with wheel monitoring on
-// an outer wrapper so the scrollable child's built-in GPUI wheel handler still
-// runs first before boundary wheels pass through.
-function liveScroll(body, c, key, handle, onWheel = null) {
-  const room = scrollRoom(handle);
-  const top = room.up ? fadeBar(c, `${key}-fade-top`, 180)?.top(0) : null;
-  const bottom = room.down ? fadeBar(c, `${key}-fade-bottom`, 0)?.bottom(0) : null;
-  if (!top && !bottom && !onWheel) return body;
-  return div().relative().w_full()
-    .when(Boolean(onWheel), (e) => e.on_scroll_wheel(onWheel))
-    .child(body)
-    .children([top, bottom].filter(Boolean));
+// A fixed-max-height scroll well using the same absolute-offset + wheel
+// mechanism as Timeline: reliable inside Timeline's absolute row stack, with
+// a right-edge thumb and soft top/bottom edge fades while content remains past
+// that edge.
+function scrollWell({ id, key, maxH, estH = maxH, state = null, onMeasured = null, onWheel = null, c, content }) {
+  const contentH = Number.isFinite(state?.contentH) ? state.contentH : null;
+  const scrollable = contentH != null && contentH > maxH + 0.5;
+  const maxTop = scrollable ? contentH - maxH : 0;
+  const top = scrollable ? Math.max(0, Math.min(maxTop, state?.top ?? 0)) : 0;
+  const boxH = contentH != null
+    ? Math.min(maxH, Math.max(1, Math.ceil(contentH)))
+    : Math.min(maxH, Math.max(28, Math.ceil(estH)));
+  const inner = content.id(id).absolute().left(0).right(0).top(-top)
+    .when(scrollable, (e) => e.pr(10))
+    .when(Boolean(onMeasured), (e) => e.on_size_change((sz, cx) => onMeasured(sz.height, cx)));
+  const fadeTop = scrollable && top > 0.5 ? fadeBar(c, `${key}-fade-top`, 180)?.top(0) : null;
+  const fadeBottom = scrollable && top < maxTop - 0.5 ? fadeBar(c, `${key}-fade-bottom`, 0)?.bottom(0) : null;
+  let thumb = null;
+  if (scrollable) {
+    const thumbH = Math.max(24, (maxH * maxH) / contentH);
+    const thumbY = ((maxH - thumbH) * top) / Math.max(1, maxTop);
+    thumb = div().id(`${key}-thumb`).absolute().right(2).top(thumbY).w(4).h(thumbH).rounded(2).bg(alpha(c.t.muted, 0.45));
+  }
+  return div().id(`${key}-well`).relative().w_full().h(boxH).overflow_hidden()
+    .when(Boolean(onWheel), (e) => e.on_scroll_wheel((event, cx) => onWheel(event, cx)))
+    .child(inner)
+    .children([fadeTop, fadeBottom, thumb].filter(Boolean));
 }
 
 // A row of the timeline (rows.js) → its element, before the column wrapper.
@@ -478,15 +479,22 @@ function toolBody(it, d, c) {
   }
   if (d.type === "bash" && d.exitCode != null) parts.push(h_flex().child(chip(`exit ${d.exitCode}`, d.exitCode === 0 ? t.dim : t.ansi1, t)));
   if (!parts.length) parts.push(div().text_size(11.5).text_color(t.dim).child(it.status === "running" ? "Running…" : "No output"));
-  const handle = c.toolBodyScroll?.(it.id) ?? null;
-  const box = div().id(`tool-body-${it.id}`).w_full().mt(2).rounded(8).bg(t.surface)
+  const estH = Math.min(TOOL_BODY_MAX_H, Math.max(48, parts.length * 44));
+  const inner = v_flex().w_full().gap(8).children(parts);
+  const well = scrollWell({
+    id: `tool-body-${it.id}`,
+    key: `tool-body-${it.id}`,
+    maxH: TOOL_BODY_MAX_H,
+    estH,
+    state: c.toolBodyWell?.(it.id) ?? null,
+    onMeasured: (h, cx) => c.toolBodyMeasured?.(it.id, h, TOOL_BODY_MAX_H, cx),
+    onWheel: (e, cx) => c.toolBodyWheel?.(it.id, e, TOOL_BODY_MAX_H, cx),
+    c,
+    content: inner,
+  });
+  return div().w_full().mt(2).rounded(8).bg(t.surface)
     .border_1().border_color(alpha(t.border, 0.5)).px(10).py(8).max_w_full()
-    .max_h(TOOL_BODY_MAX_H).min_h(0).overflow_y_scrollbar()
-    .when(Boolean(handle), (e) => e.track_scroll(handle))
-    .child(v_flex().w_full().gap(8).children(parts));
-  return div().w_full()
-    .on_scroll_wheel((event, cx) => c.toolBodyWheel?.(it.id, event, cx))
-    .child(box);
+    .child(well);
 }
 
 // A work group: a semantic phase tile and a summary row; open, its cards hang
@@ -511,15 +519,26 @@ function group(r, c) {
   // an explicit height that changes once, with a native transition.
   const anim = c.groupAnim(r.id);
   const shownMembers = anim?.target === "close" ? r.items : members;
-  let inner = shownMembers.length
-    ? v_flex().id(`grp-cards-${r.id}`).flex_none().gap(3).pt(2).on_size_change((sz, cx) => c.groupMeasured(r.id, sz.height, cx))
-      .children(shownMembers.map((m) => (m.kind === "thinking" ? thinking(m, c) : tool(m, c))))
-    : null;
-  if (inner && (open || anim?.target === "close")) {
-    const handle = open ? c.groupScroll?.(r.id, shownMembers.length) ?? null : null;
-    const scroller = inner.w_full().min_h(0).max_h(EXPANDED_GROUP_MAX_H).overflow_y_scrollbar()
-      .when(Boolean(handle), (e) => e.track_scroll(handle));
-    inner = liveScroll(scroller, c, `grp-${r.id}`, handle, (event, cx) => c.groupWheel?.(r.id, event, cx));
+  let inner = null;
+  if (shownMembers.length) {
+    const cardsList = v_flex().w_full().gap(3).pt(2)
+      .children(shownMembers.map((m) => (m.kind === "thinking" ? thinking(m, c) : tool(m, c))));
+    if (open || anim?.target === "close") {
+      inner = scrollWell({
+        id: `grp-cards-${r.id}`,
+        key: `grp-${r.id}`,
+        maxH: EXPANDED_GROUP_MAX_H,
+        estH: shownMembers.length * 28,
+        state: open ? c.groupWell?.(r.id) ?? null : null,
+        onMeasured: (h, cx) => c.groupWellMeasured?.(r.id, h, EXPANDED_GROUP_MAX_H, cx),
+        onWheel: open ? (e, cx) => c.groupWheel?.(r.id, e, EXPANDED_GROUP_MAX_H, cx) : null,
+        c,
+        content: cardsList,
+      });
+    } else {
+      inner = cardsList.id(`grp-cards-${r.id}`).flex_none()
+        .on_size_change((sz, cx) => c.groupMeasured(r.id, sz.height, cx));
+    }
   }
   let body = inner ? railBody(div().pt(2).child(inner), c) : null;
   if (body && anim) {
@@ -546,11 +565,19 @@ function agentPhase(r, c) {
     .child(div().flex_none().font_medium().child("Agents"))
     .child(div().flex_none().child(running ? `· ${active} working` : label))
     .when(failed, (e) => e.child(div().flex_none().text_size(11.5).text_color(t.ansi1).child("Needs attention")));
-  const handle = c.groupScroll?.(r.id, r.items.length) ?? null;
-  let scroller = v_flex().id(`agent-phase-body-${r.id}`).w_full().min_h(0).max_h(EXPANDED_GROUP_MAX_H).overflow_y_scrollbar().gap(3).pt(2)
-    .when(Boolean(handle), (e) => e.track_scroll(handle))
+  const content = v_flex().w_full().gap(3).pt(2)
     .children(r.items.map((it) => tool(it, c)));
-  scroller = liveScroll(scroller, c, `agent-phase-${r.id}`, handle, (event, cx) => c.groupWheel?.(r.id, event, cx));
+  const scroller = scrollWell({
+    id: `agent-phase-body-${r.id}`,
+    key: `agent-phase-${r.id}`,
+    maxH: EXPANDED_GROUP_MAX_H,
+    estH: r.items.length * 46,
+    state: c.groupWell?.(r.id) ?? null,
+    onMeasured: (h, cx) => c.groupWellMeasured?.(r.id, h, EXPANDED_GROUP_MAX_H, cx),
+    onWheel: (e, cx) => c.groupWheel?.(r.id, e, EXPANDED_GROUP_MAX_H, cx),
+    c,
+    content,
+  });
   const body = railBody(div().pt(2).child(scroller), c);
   return v_flex().child(head).child(body);
 }
@@ -794,12 +821,20 @@ function agentCard(it, d, c) {
   if (open && (steps.length || final)) {
     const pieces = [];
     if (steps.length) {
-      const handle = c.agentStepsScroll?.(it.id, steps.length) ?? null;
-      let list = v_flex().id(`agent-steps-${it.id}`).w_full().min_h(0).gap(3).max_h(EXPANDED_GROUP_MAX_H).overflow_y_scrollbar()
-        .when(Boolean(handle), (e) => e.track_scroll(handle))
+      const content = v_flex().w_full().gap(3)
         .children(steps.map((k) => (k.kind === "tool" ? tool(k, c) : k.kind === "thinking" ? thinking(k, c)
           : k.kind === "assistant" ? div().flex_none().text_size(13).line_height("20px").text_color(t.muted).child(blocks(k, c)) : item(k, c))));
-      list = liveScroll(list, c, `agent-steps-${it.id}`, handle, (event, cx) => c.agentStepsWheel?.(it.id, event, cx));
+      const list = scrollWell({
+        id: `agent-steps-${it.id}`,
+        key: `agent-steps-${it.id}`,
+        maxH: EXPANDED_GROUP_MAX_H,
+        estH: steps.length * 28,
+        state: c.agentStepsWell?.(it.id) ?? null,
+        onMeasured: (h, cx) => c.agentStepsMeasured?.(it.id, h, EXPANDED_GROUP_MAX_H, cx),
+        onWheel: (e, cx) => c.agentStepsWheel?.(it.id, e, EXPANDED_GROUP_MAX_H, cx),
+        c,
+        content,
+      });
       pieces.push(railBody(div().pt(2).child(list), c));
     }
     if (final) {
