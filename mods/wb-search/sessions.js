@@ -32,6 +32,94 @@ const previewText = (value, max = 3200) => {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 };
 
+const PROVIDER_LABELS = {
+  claude: "Claude",
+  codex: "Codex",
+  agy: "Antigravity",
+  pi: "Pi",
+  myflicker: "MyFlicker",
+};
+
+function providerLabel(id) {
+  const key = String(id ?? "").trim().toLowerCase();
+  if (!key) return "";
+  return PROVIDER_LABELS[key] ?? `${key[0].toUpperCase()}${key.slice(1)}`;
+}
+
+function shortCwd(cwd) {
+  const raw = String(cwd ?? "").trim().replace(/\/+$/, "");
+  if (!raw) return "";
+  if (raw === "~") return "~";
+  const parts = raw.split("/").filter(Boolean);
+  if (!parts.length) return "/";
+  return parts.slice(-2).join("/");
+}
+
+function relativeTime(ts) {
+  const value = Number(ts);
+  if (!Number.isFinite(value) || value <= 0) return "";
+  const diff = Math.max(0, Date.now() - value);
+  const minutes = Math.floor(diff / 60_000);
+  if (minutes < 1) return "刚刚";
+  if (minutes < 60) return `${minutes} 分钟前`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} 小时前`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days} 天前`;
+  const d = new Date(value);
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+function liveStatusBadge(status, t) {
+  const value = String(status ?? "").trim();
+  if (!value) return null;
+  if (/blocked|wait|input|prompt/i.test(value)) return { label: "等待输入", color: t.blocked ?? t.accent };
+  if (/work|busy|run|process|think/i.test(value)) return { label: "运行中", color: t.accent };
+  if (/done/i.test(value)) return { label: "已完成", color: t.muted };
+  if (/idle|ready/i.test(value)) return { label: "空闲", color: t.dim };
+  return null;
+}
+
+function cleanTerminalPreview(value, maxLines = 80, maxChars = 4000) {
+  const raw = String(value ?? "")
+    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "")
+    .replace(/\u001b[@-Z\\-_]/g, "")
+    .replace(/\r/g, "")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
+    .replace(/\t/g, "  ");
+  let lines = raw.split("\n").map((line) => line.trimEnd());
+  const nonHost = lines.filter((line) => !/^herdr-chat-host\b/i.test(line.trim()));
+  if (nonHost.some((line) => line.trim())) lines = nonHost;
+  while (lines.length && !lines[0].trim()) lines.shift();
+  while (lines.length && !lines.at(-1).trim()) lines.pop();
+  const collapsed = [];
+  for (const line of lines) {
+    if (!line.trim() && collapsed.length && !collapsed.at(-1).trim()) continue;
+    collapsed.push(line);
+  }
+  const sliced = collapsed.length > maxLines;
+  let text = (sliced ? collapsed.slice(-maxLines) : collapsed).join("\n").trim();
+  if (text.length > maxChars) {
+    text = `… (较早输出已省略)\n${text.slice(-maxChars).replace(/^[^\n]*\n?/, "")}`.trim();
+  } else if (sliced && text) {
+    text = `… (仅显示最近 ${maxLines} 行)\n${text}`;
+  }
+  return text;
+}
+
+const isLiveChat = (item) => Boolean(item?.isChat || item?.chat || item?.chatId);
+
+function joinMeta(...parts) {
+  const result = [];
+  for (const part of parts) {
+    const text = String(part ?? "").trim();
+    if (!text || result.includes(text)) continue;
+    result.push(text);
+  }
+  return result.join(" · ");
+}
+
 const parseObject = (value) => {
   try {
     const parsed = JSON.parse(value ?? "{}");
@@ -229,6 +317,11 @@ export class SessionsController {
     this.sourceError = null;
   }
 
+  resetPreviewScroll() {
+    this.previewScroll?.release?.();
+    this.previewScroll = ScrollHandle.new();
+  }
+
   requestSearch(cx) {
     const token = ++this.searchToken;
     this.debounceToken++;
@@ -241,7 +334,7 @@ export class SessionsController {
     this.liveActivationKey = null;
     this.footerError = null;
     this.sourceError = null;
-    this.previewScroll = ScrollHandle.new();
+    this.resetPreviewScroll();
     if (this.mode === "live") {
       this.live = [];
       this.liveStatus = "正在搜索活动会话…";
@@ -271,7 +364,7 @@ export class SessionsController {
     }
     this.footerError = null;
     this.sourceError = null;
-    this.previewScroll = ScrollHandle.new();
+    this.resetPreviewScroll();
     cx.notify();
     cx.timer.after(DEBOUNCE_MS, () => {
       if (this.active && this.debounceToken === debounce) this.loadQuery(cx, token, this.mode, this.query.trim());
@@ -331,12 +424,38 @@ export class SessionsController {
     this.selectionToken++;
     this.actionToken++;
     const token = ++this.previewToken;
-    this.previewScroll = ScrollHandle.new();
+    this.resetPreviewScroll();
     if (mode === "live") {
-      const text = item.output || item.snippet || "";
-      this.preview = text ? [{ role: "live", text }] : [];
-      this.previewStatus = text ? null : "当前会话没有可预览的输出";
+      const fallbackText = cleanTerminalPreview(item.output || item.snippet || "");
+      const ref = item.sessionRef || item.sessionFile;
+      const canLoadChatPreview = isLiveChat(item) && typeof item.provider === "string" && item.provider
+        && typeof ref === "string" && Boolean(ref);
+      this.preview = fallbackText ? [{ role: "live", text: fallbackText }] : [];
+      if (!canLoadChatPreview) {
+        this.previewStatus = fallbackText ? null : "当前会话没有可预览的输出";
+        cx.notify();
+        return;
+      }
+      this.previewStatus = fallbackText ? null : "正在读取会话预览…";
       cx.notify();
+      cx.spawn(async (cx) => {
+        try {
+          const node = await runtimeNode();
+          const result = await runSearch(node, "preview", ["--provider", item.provider, "--ref", ref]);
+          if (!this.active || this.previewToken !== token) return;
+          const turns = cliArray(result, "Live preview");
+          if (turns.length) {
+            this.preview = turns;
+            this.previewStatus = null;
+          } else if (!fallbackText) {
+            this.previewStatus = "当前会话没有可预览的输出";
+          }
+        } catch {
+          if (!this.active || this.previewToken !== token) return;
+          if (!fallbackText) this.previewStatus = "当前会话没有可预览的输出";
+        }
+        cx.notify();
+      });
       return;
     }
 
@@ -484,30 +603,42 @@ export class SessionsController {
   row(kind, item, index, t) {
     const key = kind === "live" ? item.addr : sessionKey(item);
     const active = this.selection?.kind === kind && this.selection.key === key;
-    const title = item.title || unmarkedText(item.snippet) || item.provider || "未命名会话";
-    const detail = item.snippet || item.output || item.cwd || "";
-    const detailLine = item.snippet
-      ? h_flex().min_w(0).flex_1().overflow_hidden().whitespace_nowrap()
-        .children(markedParts(item.snippet).map((part) => div().flex_none().when(part.highlighted, (e) => e.bg(`${t.accent}33`).rounded(2))
-          .text_color(t.dim).child(part.text)))
-      : div().w_full().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(itemText(detail, 160));
+    const title = itemText(item.title || unmarkedText(item.snippet) || item.provider || "未命名会话", 100);
+    const badge = kind === "live" ? liveStatusBadge(item.status, t) : null;
+    const rawSnippet = String(item.snippet ?? "");
+    const hasHighlight = /<mark>/i.test(rawSnippet);
+    const cleanSnippet = itemText(unmarkedText(rawSnippet), 160);
+    const showSnippet = Boolean(rawSnippet)
+      && (hasHighlight || (Boolean(this.query.trim()) && cleanSnippet && cleanSnippet !== title));
+    const fallbackMeta = kind === "live"
+      ? joinMeta(providerLabel(item.provider || item.agent), item.space, item.tab !== title ? item.tab : "", shortCwd(item.cwd))
+      : joinMeta(providerLabel(item.provider), shortCwd(item.cwd), relativeTime(item.updatedAt));
+    const fallbackText = fallbackMeta || cleanSnippet || itemText(item.output || item.cwd || "", 160);
+    const detailLine = showSnippet
+      ? h_flex().w_full().min_w(0).overflow_hidden().whitespace_nowrap().text_size(10.5)
+        .children(markedParts(rawSnippet).map((part) => div().flex_none().when(part.highlighted, (e) => e.bg(`${t.accent}33`).rounded(2))
+          .text_color(part.highlighted ? t.foreground : t.dim).child(part.text)))
+      : div().w_full().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(fallbackText);
     const safeKey = `${index}-${String(key).replace(/[^A-Za-z0-9_-]/g, "-")}`;
+    const rowIcon = kind === "archive" || isLiveChat(item) ? "mods/chat/icons/message.svg" : "mods/chat/icons/terminal.svg";
     return h_flex().id(`wb-search-${kind}-${safeKey}`).w_full().h(48).flex_none().min_w(0).px(9).gap(8).items_center().rounded(9).cursor_pointer()
       .when(active, (e) => e.bg(t.selected))
       .when(!active, (e) => e.hover((s) => s.bg(t.hover)))
       .on_click((_event, cx) => this.select(kind, item, cx))
-      .child(svg(kind === "live" ? "mods/chat/icons/terminal.svg" : "mods/chat/icons/message.svg").size(14).flex_none().text_color(active ? t.foreground : t.muted))
+      .child(svg(rowIcon).size(14).flex_none().text_color(active ? t.foreground : t.muted))
       .child(v_flex().flex_1().min_w(0).gap(3)
-        .child(div().w_full().min_w(0).truncate().text_size(12).text_color(t.foreground).child(itemText(title, 100)))
+        .child(h_flex().w_full().min_w(0).items_center().gap(6)
+          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(title))
+          .when(Boolean(badge), (e) => e.child(div().flex_none().text_size(10).text_color(badge.color).child(badge.label))))
         .child(detailLine));
   }
 
   columnView(kind, title, items, status, scroll, t) {
-    return v_flex().id("wb-search-session-results-column").flex_1().min_w(0).min_h(0).gap(5)
+    return v_flex().id("wb-search-session-results-column").h_full().min_w(0).min_h(0).overflow_hidden().gap(5)
       .child(h_flex().h(22).flex_none().px(3).gap(6).items_center()
         .child(div().flex_1().text_size(10.5).font_semibold().text_color(t.muted).child(title))
         .child(div().flex_none().text_size(10).text_color(t.dim).child(String(items.length))))
-      .child(v_flex().id("wb-search-session-results-list").flex_1().min_h(0).gap(2).overflow_y_scrollbar().track_scroll(scroll)
+      .child(v_flex().id("wb-search-session-results-list").w_full().flex_1().min_w(0).min_h(0).gap(2).overflow_y_scrollbar().track_scroll(scroll)
         .children(items.map((item, index) => this.row(kind, item, index, t)))
         .when(!items.length, (e) => e.child(div().p(9).text_size(11).text_color(t.dim).child(status ?? "没有匹配的会话"))));
   }
@@ -524,24 +655,39 @@ export class SessionsController {
   renderPreview(cx, t, mode) {
     const selected = this.selectedItem(mode);
     const selectedKind = mode === "live" ? "LIVE" : "ARCHIVE";
-    return v_flex().id("wb-search-session-preview").flex_1().min_w(0).min_h(0).gap(6).px(10).py(7).rounded(10).bg(t.chrome)
-      .child(h_flex().h(24).flex_none().items_center().gap(7)
-        .child(div().flex_none().text_size(10).font_semibold().text_color(t.accent).child(selected ? selectedKind : "PREVIEW"))
-        .child(div().id("wb-search-preview-title").flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground)
-          .child(selected?.title || unmarkedText(selected?.snippet) || "选择会话查看预览"))
-        .when(Boolean(selected), (e) => e.child(mode === "live"
-          ? this.previewAction("wb-search-preview-action-live", "聚焦", false, t, cx)
-          : h_flex().flex_none().gap(4)
-            .child(this.previewAction("wb-search-preview-action-chat", "Chat 打开", false, t, cx))
-            .child(this.previewAction("wb-search-preview-action-terminal", "终端恢复", true, t, cx))))
-        .when(this.actionBusy, (e) => e.child(div().text_size(10).text_color(t.dim).child("正在恢复…"))))
-      .child(v_flex().id("wb-search-session-preview-list").flex_1().min_h(0).gap(5).overflow_y_scrollbar().track_scroll(this.previewScroll)
+    const meta = selected
+      ? (mode === "live"
+        ? joinMeta(providerLabel(selected.provider || selected.agent), selected.space, selected.tab, shortCwd(selected.cwd))
+        : joinMeta(providerLabel(selected.provider), shortCwd(selected.cwd), relativeTime(selected.updatedAt)))
+      : "";
+    const mono = t.typography?.mono ?? "JetBrains Mono";
+    return v_flex().id("wb-search-session-preview").flex_1().h_full().min_w(0).min_h(0).overflow_hidden().gap(6).px(10).py(7).rounded(10).bg(t.chrome)
+      .child(v_flex().w_full().min_w(0).flex_none().gap(2)
+        .child(h_flex().h(24).w_full().min_w(0).flex_none().items_center().gap(7)
+          .child(div().flex_none().text_size(10).font_semibold().text_color(t.accent).child(selected ? selectedKind : "PREVIEW"))
+          .child(div().id("wb-search-preview-title").flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground)
+            .child(selected?.title || unmarkedText(selected?.snippet) || "选择会话查看预览"))
+          .when(Boolean(selected), (e) => e.child(mode === "live"
+            ? this.previewAction("wb-search-preview-action-live", "聚焦", false, t, cx)
+            : h_flex().flex_none().gap(4)
+              .child(this.previewAction("wb-search-preview-action-chat", "Chat 打开", false, t, cx))
+              .child(this.previewAction("wb-search-preview-action-terminal", "终端恢复", true, t, cx))))
+          .when(this.actionBusy, (e) => e.child(div().text_size(10).text_color(t.dim).child("正在恢复…"))))
+        .when(Boolean(meta), (e) => e.child(div().w_full().min_w(0).flex_none().truncate().text_size(10.5).text_color(t.dim).child(meta))))
+      .child(v_flex().id("wb-search-session-preview-list").w_full().flex_1().min_w(0).min_h(0).gap(6).overflow_y_scrollbar().track_scroll(this.previewScroll)
         .when(this.previewStatus, (e) => e.child(div().p(7).text_size(11).text_color(t.dim).child(this.previewStatus)))
         .children(this.preview.map((turn, index) => {
-          const role = turn.role === "user" ? "我" : turn.role === "assistant" ? "AI" : turn.role === "live" ? "LIVE" : turn.role || "会话";
+          if (turn.role === "live") {
+            const lines = previewText(turn.text, 4000).split("\n").map((line) => div().w_full().min_w(0).whitespace_normal().child(line || "\u00a0"));
+            return v_flex().id(`wb-search-session-preview-turn-${index}`).w_full().min_w(0).flex_none().gap(4).p(8).rounded(8)
+              .bg(t.background).border_1().border_color(t.border)
+              .child(div().text_size(10).text_color(t.dim).child("终端输出"))
+              .child(v_flex().w_full().min_w(0).font_family(mono).text_size(11).text_color(t.foreground).gap(1).children(lines));
+          }
+          const role = turn.role === "user" ? "我" : turn.role === "assistant" ? "AI" : turn.role || "会话";
           const lines = previewText(turn.text).split("\n").map((line) => div().w_full().min_w(0).whitespace_normal().child(line || "\u00a0"));
           return v_flex().id(`wb-search-session-preview-turn-${index}`).w_full().min_w(0).flex_none().gap(3).px(8).py(6).rounded(9)
-            .when(turn.role === "user" || turn.role === "live", (e) => e.bg(t.raised))
+            .when(turn.role === "user", (e) => e.bg(t.raised))
             .child(div().text_size(10).text_color(turn.role === "assistant" ? t.accent : t.muted).child(role))
             .child(v_flex().w_full().min_w(0).text_size(11).text_color(t.foreground).children(lines));
         })));
@@ -553,12 +699,12 @@ export class SessionsController {
     const items = kind === "live" ? this.live : this.archived;
     const status = kind === "live" ? this.liveStatus : this.archiveStatus;
     const scroll = kind === "live" ? this.liveScroll : this.archiveScroll;
-    return v_flex().id("wb-search-sessions").flex_1().min_w(0).min_h(0).gap(7)
-      .child(h_flex().id("wb-search-session-work-area").flex_1().min_h(0).min_w(0).gap(8)
-        .child(this.columnView(kind, kind === "live" ? "LIVE" : "历史会话", items, status, scroll, t).w(350).flex_none())
-        .child(div().w(1).flex_none().bg(t.border))
+    return v_flex().id("wb-search-sessions").w_full().flex_1().min_w(0).min_h(0).overflow_hidden().gap(7)
+      .child(h_flex().id("wb-search-session-work-area").w_full().flex_1().min_h(0).min_w(0).items_stretch().overflow_hidden().gap(8)
+        .child(this.columnView(kind, kind === "live" ? "LIVE" : "历史会话", items, status, scroll, t).w(350).h_full().min_h(0).flex_none().overflow_hidden())
+        .child(div().w(1).h_full().flex_none().bg(t.border))
         .child(this.renderPreview(cx, t, currentMode)))
-      .when(Boolean(this.footerError), (e) => e.child(h_flex().id("wb-search-session-error").w_full().min_w(0).px(8).py(5).rounded(8).bg(t.raised)
+      .when(Boolean(this.footerError), (e) => e.child(h_flex().id("wb-search-session-error").w_full().flex_none().min_w(0).px(8).py(5).rounded(8).bg(t.raised)
         .child(div().flex_1().min_w(0).whitespace_normal().text_size(10.5).text_color(t.ansi1).child(this.footerError))));
   }
 }

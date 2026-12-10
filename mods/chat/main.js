@@ -294,7 +294,7 @@ export default class HerdrChat extends View {
         }),
         persist: this.delegationPersist,
         openTab: (target) => this.openDelegationTab(target),
-        onChange: () => { this.debug.mark(); cx.notify(); },
+        onChange: () => { this.syncAgentScrolls(); this.debug.mark(); cx.notify(); },
       });
     }
     if (!this.cwd) this.cwd = p.cwd ?? null;
@@ -945,6 +945,7 @@ export default class HerdrChat extends View {
       this.full.clear();
       this.afterState(cx);
       this.syncCode(cx);
+      this.syncAgentScrolls();
     } else if (rec.t === "patch") {
       if (!this.store.patch(rec)) {
         this.log(`seq gap at ${rec.seq} (had ${this.store.seq}): resync`);
@@ -953,6 +954,7 @@ export default class HerdrChat extends View {
       }
       if (rec.state) this.afterState(cx);
       if (rec.upsert?.some((it) => it.kind === "assistant" && it.blocks)) this.syncCode(cx);
+      this.syncAgentScrolls();
     } else if (rec.t === "toast") {
       notify({ title: this.providerName(), body: rec.text, level: rec.level === "warning" ? "warning" : rec.level === "error" ? "error" : "info" });
       this.log(`toast ${rec.level}: ${rec.text}`);
@@ -978,6 +980,7 @@ export default class HerdrChat extends View {
           } catch (e) {
             this.log(`delegations scope: ${message(e)}`);
           }
+          this.syncAgentScrolls();
           this.debug.mark();
           cx.notify();
         });
@@ -1812,6 +1815,7 @@ export default class HerdrChat extends View {
     } else if (this.expanded.has(id)) this.expanded.delete(id);
     else this.expanded.add(id);
     if (id.startsWith("code:")) this.setCodeProps(id.slice(5), null, cx);
+    this.syncAgentScrolls();
     this.debug.mark();
     cx.notify();
   }
@@ -2294,6 +2298,7 @@ export default class HerdrChat extends View {
       f.input = InputState.new({ placeholder: "Find in chat" });
       f.input.on("change", (_e, cx) => {
         this.refreshChatFind(this.chatRows(), cx, { reset: true });
+        this.syncAgentScrolls();
         cx.notify();
       });
       f.input.on("submit", (_e, cx) => this.stepChatFind(1, cx));
@@ -2301,6 +2306,7 @@ export default class HerdrChat extends View {
     const wasOpen = f.open;
     f.open = true;
     this.refreshChatFind(this.chatRows(), cx, { reset: !wasOpen });
+    this.syncAgentScrolls();
     this.focusInput();
     cx.timer.after(150, () => { if (f.open) this.focusInput(); });
     this.debug.mark();
@@ -2351,8 +2357,10 @@ export default class HerdrChat extends View {
     if (!f.open) return;
     f.at = stepMatch(f.matches, f.at, direction);
     const match = f.at >= 0 ? f.matches[f.at] : null;
-    if (match) this.activateChatFind(match, this.chatRows());
-    else f.pending = null;
+    if (match) {
+      this.activateChatFind(match, this.chatRows());
+      this.syncAgentScrolls();
+    } else f.pending = null;
     this.debug.mark();
     cx.notify();
   }
@@ -2583,6 +2591,8 @@ export default class HerdrChat extends View {
     this.contextPublisher?.close();
     owners.delete(this.uid);
     this.delegation?.close();
+    this.pruneScrolls(this.groupScrolls, new Set());
+    this.pruneScrolls(this.agentStepsScrolls, new Set());
     // A sub-agent's host is its parent's: closing its peek or its tab leaves it running.
     if (this.sub || this.conn.hostTerminal()?.parent) {
       this.conn?.close();
@@ -2825,11 +2835,8 @@ export default class HerdrChat extends View {
   }
 
   trackedScroll(map, id, count) {
-    let state = map.get(id);
-    if (!state) {
-      state = { handle: ScrollHandle.new(), follow: true, count: 0 };
-      map.set(id, state);
-    }
+    const state = map.get(id);
+    if (!state) return null;
     state.count = count;
     if (!state.follow && scrollAtBottom(state.handle)) state.follow = true;
     if (state.follow && count) state.handle.scroll_to_item(count - 1);
@@ -2880,12 +2887,12 @@ export default class HerdrChat extends View {
   pruneScrolls(map, keep) {
     for (const [id, state] of map) {
       if (keep.has(id)) continue;
-      state.handle.release();
+      state.handle?.release?.();
       map.delete(id);
     }
   }
 
-  pruneAgentScrolls(rows) {
+  syncAgentScrolls(rows = this.chatRows()) {
     const groups = new Set();
     for (const row of rows) {
       if (row.kind !== "group") continue;
@@ -2896,6 +2903,12 @@ export default class HerdrChat extends View {
     }
     const steps = new Set(this.store.items.filter((it) => it.kind === "tool" && it.detail?.type === "agent"
       && (it.status === "running" || it.status === "pending") && this.expanded.has(`kids:${it.id}`)).map((it) => it.id));
+    for (const id of groups) {
+      if (!this.groupScrolls.has(id)) this.groupScrolls.set(id, { handle: ScrollHandle.new(), follow: true, count: 0 });
+    }
+    for (const id of steps) {
+      if (!this.agentStepsScrolls.has(id)) this.agentStepsScrolls.set(id, { handle: ScrollHandle.new(), follow: true, count: 0 });
+    }
     this.pruneScrolls(this.groupScrolls, groups);
     this.pruneScrolls(this.agentStepsScrolls, steps);
   }
@@ -3050,7 +3063,6 @@ export default class HerdrChat extends View {
     const t = theme();
     const s = this.store.state;
     const rows = (this.rows = this.chatRows());
-    this.pruneAgentScrolls(rows);
     if (this.chatFind.open) this.refreshChatFind(rows, cx);
     this.children = rows.children;
     const c = this.ctx(t);

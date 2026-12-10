@@ -343,3 +343,52 @@ test("a timed-out terminal read does not discard other matching live results", a
 
   assert.deepEqual(result.map((row) => row.addr), ["fast"]);
 });
+
+test("live search filters noisy host and shell titles, cleans ANSI output, and skips banner snippets", async (t) => {
+  const layout = { spaces: [{ id: "space-1", folder: "/repo", tabs: [{ id: "tab-chat", root: {
+    id: "root", type: "block", children: [],
+    content: { mod: "chat", props: { chat: "chat-clean" } },
+  } }] }] };
+  const env = await fixture({
+    terminals: [terminal("chat-host-1", "node"), terminal("shell-1", "zsh")],
+    details: {
+      "chat-host-1": terminalInfo("chat-host-1", {
+        argv: ["node", "/app/host.mjs", "serve", "--chat", "chat-clean", "--provider", "claude", "--session", sessionRef],
+        title: "herdr-chat-host · chat c-1234 · /Users/dev/project",
+        labels: { "herdr-chat.chat": "chat-clean", "herdr-chat.role": "host" },
+      }),
+      "shell-1": terminalInfo("shell-1", {
+        argv: ["zsh"],
+        title: "alice@macbook:~/code/github/herdr-quartz",
+      }),
+    },
+    reads: {
+      "chat-host-1": { text: "herdr-chat-host 0.7.0\n─────\nImplemented feature X\nWorking on tests" },
+      "shell-1": { text: "\u001b[32mgood\u001b[0m\n───\nLatest shell line" },
+    },
+    spaces: [{
+      id: "space-1",
+      name: "Workspace",
+      active: true,
+      tabs: [
+        { id: "tab-chat", name: "Design Review", active: true, terminals: [] },
+        { id: "tab-shell", name: "zsh", active: false, terminals: [{ terminal: "shell-1", pane: "pane-shell", status: "idle", app: "zsh" }] },
+      ],
+    }],
+    layout,
+  });
+  t.after(env.close);
+  await env.chat("chat-clean", { provider: "claude", sessionFile: sessionRef, terminal: "chat-host-1" });
+
+  const results = await searchLive({ query: "", env: env.env, appHome: env.appHome });
+  const chat = results.find((row) => row.addr === "chat-host-1");
+  const shell = results.find((row) => row.addr === "shell-1");
+
+  assert.equal(chat.title, "Design Review");
+  assert.equal(chat.snippet, "Working on tests");
+  assert.equal(chat.cwd, "/repo");
+
+  assert.equal(shell.title, "github/herdr-quartz");
+  assert.equal(shell.snippet, "Latest shell line");
+  assert.doesNotMatch(shell.output, /\u001b/);
+});

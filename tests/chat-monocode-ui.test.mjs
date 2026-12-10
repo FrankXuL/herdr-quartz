@@ -359,3 +359,63 @@ test("the Tasks panel owns a capsule progress and a bounded step well", () => {
   assert.ok(well, "long plans scroll inside their own 320 px well");
   assert.match(allText(el), /Run the tests/);
 });
+
+test("scroll handles for live groups and agent steps are synced outside render and never created in trackedScroll", () => {
+  const extract = (name, keyword = "  ") => extractMethod(mainSource, name);
+  const isAtBottom = new Function(`${extractFunction(mainSource, "scrollAtBottom")}; return scrollAtBottom;`)();
+  let inRender = false;
+  let created = 0;
+  let released = 0;
+  const fakeScroll = {
+    new() {
+      if (inRender) throw new Error("ScrollHandle.new() cannot run during render");
+      created += 1;
+      return {
+        offset: () => ({ y: 0 }),
+        content_size: () => ({ height: 600 }),
+        viewport_size: () => ({ height: 260 }),
+        scroll_to_item() {},
+        release() { released += 1; return true; },
+      };
+    },
+  };
+  const Host = new Function(
+    "ScrollHandle", "scrollAtBottom", "defaultOpen",
+    `return class {\n${extract("trackedScroll")}\n${extract("pruneScrolls")}\n${extract("syncAgentScrolls")}\n};`,
+  )(fakeScroll, isAtBottom, defaultOpen);
+  const host = new Host();
+  host.groups = new Map([["g-work", true]]);
+  host.expanded = new Set(["kids:agent-run"]);
+  host.groupScrolls = new Map();
+  host.agentStepsScrolls = new Map();
+  const runningTool = toolItem("t-run", { type: "bash", command: "make" }, { status: "running" });
+  const runningAgent = toolItem("agent-run", { type: "agent", description: "Search" }, { status: "running" });
+  let rows = [
+    { id: "g-work", kind: "group", items: [runningTool] },
+    { id: "g-agents", kind: "group", agentPhase: true, items: [runningAgent] },
+  ];
+  host.store = { items: [runningTool, runningAgent] };
+  host.chatRows = () => rows;
+
+  host.syncAgentScrolls();
+  assert.equal(created, 3, "non-render sync allocates handles for active group, agent phase, and expanded agent card");
+
+  inRender = true;
+  assert.ok(host.trackedScroll(host.groupScrolls, "g-work", 1));
+  assert.ok(host.trackedScroll(host.groupScrolls, "g-agents", 1));
+  assert.ok(host.trackedScroll(host.agentStepsScrolls, "agent-run", 1));
+  assert.equal(host.trackedScroll(host.groupScrolls, "missing-group", 1), null, "missing handle returns null instead of calling ScrollHandle.new()");
+  assert.equal(created, 3);
+  inRender = false;
+
+  runningTool.status = "done";
+  runningAgent.status = "done";
+  host.syncAgentScrolls();
+  assert.equal(released, 3, "settled scroll handles are released outside render");
+  assert.equal(host.groupScrolls.size, 0);
+  assert.equal(host.agentStepsScrolls.size, 0);
+
+  const renderBody = extract("renderChat");
+  assert.equal(renderBody.includes("pruneAgentScrolls"), false, "renderChat must not prune or mutate scroll handles");
+  assert.equal(renderBody.includes("syncAgentScrolls"), false, "renderChat must not sync scroll handles during render");
+});

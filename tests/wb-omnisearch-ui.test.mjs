@@ -9,17 +9,25 @@ const sessionsSource = await readFile(new URL("../mods/wb-search/sessions.js", i
 const stateCliPath = fileURLToPath(new URL("../mods/wb-session-restore/state-cli.mjs", import.meta.url));
 
 function makeBuilder(events) {
-  let id = null, highlighted = false;
+  let id = null, highlighted = false, propSet = null;
+  events.styles ??= new Map();
   let builder;
   builder = new Proxy({}, {
     get(_target, method) {
-      if (method === "id") return (value) => { id = value; events.set(`${id}:rendered`, true); return builder; };
-      if (method === "on_click") return (callback) => { if (id) events.set(`${id}:click`, callback); return builder; };
-      if (method === "on_key_down") return (callback) => { if (id) events.set(`${id}:key`, callback); return builder; };
-      if (method === "on_hover") return (callback) => { if (id) events.set(`${id}:hover`, callback); return builder; };
+      if (method === "id") return (value) => {
+        id = value;
+        events.set(`${id}:rendered`, true);
+        propSet = events.styles.get(id) ?? new Set();
+        events.styles.set(id, propSet);
+        return builder;
+      };
+      if (method === "on_click") return (callback) => { propSet?.add(method); if (id) events.set(`${id}:click`, callback); return builder; };
+      if (method === "on_key_down") return (callback) => { propSet?.add(method); if (id) events.set(`${id}:key`, callback); return builder; };
+      if (method === "on_hover") return (callback) => { propSet?.add(method); if (id) events.set(`${id}:hover`, callback); return builder; };
       if (method === "when") return (condition, render) => { if (condition) render(builder); return builder; };
-      if (method === "bg") return () => { highlighted = true; return builder; };
+      if (method === "bg") return () => { propSet?.add(method); highlighted = true; return builder; };
       if (method === "child") return (value) => {
+        propSet?.add(method);
         if (typeof value === "string") {
           events.texts.push(value);
           if (id) events.set(`${id}:text`, value);
@@ -27,8 +35,8 @@ function makeBuilder(events) {
         }
         return builder;
       };
-      if (method === "children") return (values = []) => { for (const value of values) builder.child(value); return builder; };
-      return () => builder;
+      if (method === "children") return (values = []) => { propSet?.add(method); for (const value of values) builder.child(value); return builder; };
+      return () => { propSet?.add(method); return builder; };
     },
   });
   return builder;
@@ -103,6 +111,7 @@ function makeHarness({ mode = "live" } = {}) {
   const inputStates = [], controllers = [], sharedValues = new Map(), sharedCalls = [], editorCalls = [], writes = [];
   events.texts = [];
   events.highlights = [];
+  events.styles = new Map();
   const focus = { pane: "focused-pane", tab: "tab-focused", space: "space-1", terminal: "host/focused", cwd: "/repo" };
   let spaces = [{ id: "space-1", active: true, folder: "/repo", tabs: [{ id: "tab-live", active: true }] }];
   let panes = [{ pane: "live-pane", tab: "tab-live", terminal: "host/live-1" }];
@@ -249,7 +258,7 @@ function makeHarness({ mode = "live" } = {}) {
     setPreviewHandler(value) { previewHandler = value; },
     setRgHandler(value) { rgHandler = value; },
     init() { view.init({}, cx); },
-    render() { events.clear(); events.texts = []; events.highlights = []; view.render(cx); },
+    render() { events.clear(); events.texts = []; events.highlights = []; events.styles.clear(); view.render(cx); },
     type(state, value) { state.set_value(value); state.handlers.change?.({}, cx); },
     click(id) { this.render(); const callback = events.get(id + ":click"); assert.ok(callback, "rendered click handler: " + id); callback({}, cx); },
     key(event, id = "wb-search") { this.render(); const callback = events.get(id + ":key"); assert.ok(callback, "rendered key handler: " + id); callback(event, cx); },
@@ -945,4 +954,105 @@ test("Content replace confirms before writing and replaces matches in the listed
     { file: "/repo/src/app.js", value: "matched in app\nmatched twice\n" },
     { file: "/repo/README.md", value: "matched in readme\n" },
   ]);
+});
+
+test("session containers enforce vertical overflow and stretch constraints", async () => {
+  const h = makeHarness({ mode: "live" });
+  h.init();
+  await h.runTasks();
+  h.render();
+
+  for (const [id, required] of [
+    ["wb-search", ["overflow_hidden", "min_h", "min_w"]],
+    ["wb-search-sessions", ["overflow_hidden", "flex_1", "min_h"]],
+    ["wb-search-session-work-area", ["items_stretch", "overflow_hidden", "flex_1", "min_h"]],
+    ["wb-search-session-results-column", ["h_full", "overflow_hidden", "min_h", "flex_none"]],
+    ["wb-search-session-preview", ["h_full", "overflow_hidden", "flex_1", "min_h"]],
+  ]) {
+    const props = h.events.styles.get(id);
+    assert.ok(props, `element ${id} rendered`);
+    for (const prop of required) assert.ok(props.has(prop), `${id} must set ${prop}`);
+  }
+});
+
+test("archive rows without a query show clean metadata instead of repeating the title", async () => {
+  const h = makeHarness({ mode: "archive" });
+  h.setArchiveHandler(async () => ({
+    code: 0,
+    stdout: JSON.stringify([{
+      provider: "claude",
+      sessionId: "arch-meta-1",
+      sessionRef: "/sessions/arch-meta-1.jsonl",
+      cwd: "/repo/archive",
+      title: "Fix database lock",
+      snippet: "Fix database lock",
+      updatedAt: Date.now() - 120_000,
+    }]),
+    stderr: "",
+  }));
+  h.init();
+  await h.runTasks();
+  h.render();
+
+  const titleMatches = h.events.texts.filter((text) => text === "Fix database lock");
+  assert.equal(titleMatches.length, 2, "title appears once in the left row and once in the preview header, never duplicated in line 2");
+  assert.ok(h.events.texts.some((text) => /^Claude · repo\/archive · \d+ 分钟前$/.test(text)));
+});
+
+test("live Chat sessions load structured conversation turns with clean fallback when preview fails", async () => {
+  const h = makeHarness({ mode: "live" });
+  h.setLiveHandler(async () => ({
+    code: 0,
+    stdout: JSON.stringify([{
+      addr: "host/chat-live",
+      space: "Workspace",
+      tab: "Review",
+      provider: "claude",
+      chat: "chat-live",
+      isChat: true,
+      sessionId: "live-chat-1",
+      sessionRef: "/sessions/live-chat.jsonl",
+      title: "Review",
+      snippet: "Working on tests",
+      output: "\u001b[31mherdr-chat-host 0.7.0\nWorking on tests",
+    }]),
+    stderr: "",
+  }));
+  h.setPreviewHandler(async () => ({
+    code: 0,
+    stdout: JSON.stringify([
+      { role: "user", text: "Please check tests" },
+      { role: "assistant", text: "All green" },
+    ]),
+    stderr: "",
+  }));
+  h.init();
+  await h.runTasks();
+  h.render();
+
+  assert.ok(h.execCalls.some(({ args }) => args[1] === "preview" && args.includes("/sessions/live-chat.jsonl")));
+  assert.ok(h.events.texts.includes("Please check tests"));
+  assert.ok(h.events.texts.includes("All green"));
+  assert.equal(h.sessions.footerError, null);
+
+  // When preview fails for another live Chat item, keep cleaned fallback output without setting footerError
+  h.setPreviewHandler(async () => ({ code: 1, stdout: "", stderr: "unreadable transcript" }));
+  h.sessions.select("live", {
+    addr: "host/chat-fallback",
+    space: "Workspace",
+    tab: "Fallback",
+    provider: "claude",
+    chat: "chat-fallback",
+    isChat: true,
+    sessionId: "live-chat-2",
+    sessionRef: "/sessions/missing.jsonl",
+    title: "Fallback",
+    output: "herdr-chat-host banner\n\u001b[32mclean fallback line\u001b[0m",
+  }, h.cx);
+  await h.runTasks();
+  h.render();
+
+  assert.equal(h.sessions.footerError, null);
+  assert.ok(h.events.texts.includes("clean fallback line"));
+  assert.ok(!h.events.texts.some((text) => text.includes("herdr-chat-host") || text.includes("\u001b")));
 });

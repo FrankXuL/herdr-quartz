@@ -12,6 +12,7 @@ import {
   parseMyFlickerTurn,
   parsePiTurn,
   previewSession as historyPreviewSession,
+  stripInjectedContext,
 } from "../wb-history/history-cli.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -22,6 +23,11 @@ const MAX_CODEX_INDEX_BYTES = 2 * 1024 * 1024;
 const SESSION_STAT_BATCH_SIZE = 64;
 const HISTORY_DRIVERS = new Set(["claude-jsonl", "codex-jsonl", "agy-jsonl", "pi-jsonl", "myflicker-jsonl"]);
 const HAS_CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const POLLUTED_CONTEXT_RE = /<(?:system-reminder|CONTEXT_SUMMARY|SYSTEM_MESSAGE|user-prompt-submit-hook)\b/i;
+
+function cleanTitle(value) {
+  return stripInjectedContext(value) || null;
+}
 
 let databaseSyncPromise;
 async function databaseSyncClass() {
@@ -199,7 +205,7 @@ async function readJsonlSession(provider, sessionRef, sourceRef, driver, stat, f
   const turns = [];
   const seen = new Map();
   let cwd = fallbackCwd;
-  let title = driver === "agy-jsonl" ? null : fallbackTitle;
+  let title = driver === "agy-jsonl" ? null : cleanTitle(fallbackTitle);
   let rolloutTitle = null;
   let sessionId = null;
   let updatedAt = Math.max(stat.mtimeMs, fallbackUpdatedAt ?? 0);
@@ -215,8 +221,8 @@ async function readJsonlSession(provider, sessionRef, sourceRef, driver, stat, f
     }
     if (!cwd && typeof row.cwd === "string") cwd = row.cwd;
     if (driver === "claude-jsonl") {
-      if (row.type === "custom-title" && typeof row.customTitle === "string" && row.customTitle.trim()) title = row.customTitle.trim();
-      if (row.type === "session_info" && typeof row.name === "string" && row.name.trim()) title = row.name.trim();
+      if (row.type === "custom-title" && typeof row.customTitle === "string" && row.customTitle.trim()) title = cleanTitle(row.customTitle) ?? title;
+      if (row.type === "session_info" && typeof row.name === "string" && row.name.trim()) title = cleanTitle(row.name) ?? title;
     } else if (driver === "codex-jsonl" && row.type === "session_meta") {
       const payload = row.payload && typeof row.payload === "object" ? row.payload : {};
       if (!cwd && typeof payload.cwd === "string") cwd = payload.cwd;
@@ -224,28 +230,28 @@ async function readJsonlSession(provider, sessionRef, sourceRef, driver, stat, f
       if (typeof payload.parent_thread_id === "string" && payload.parent_thread_id.trim()) subagent = true;
       if (payload.source && typeof payload.source === "object" && payload.source.subagent) subagent = true;
       if (typeof payload.session_id === "string" && payload.session_id && typeof payload.id === "string" && payload.id && payload.session_id !== payload.id) subagent = true;
-      const candidate = payload.name ?? payload.title;
-      if (typeof candidate === "string" && candidate.trim()) {
-        rolloutTitle = candidate.trim();
+      const candidate = cleanTitle(payload.name ?? payload.title);
+      if (candidate) {
+        rolloutTitle = candidate;
         title = rolloutTitle;
       }
     } else if (driver === "pi-jsonl" && row.type === "session") {
       if (!cwd && typeof row.cwd === "string") cwd = row.cwd;
       sessionId ??= typeof row.id === "string" ? row.id : null;
-      const candidate = row.name ?? row.title;
-      if (typeof candidate === "string" && candidate.trim()) title = candidate.trim();
+      const candidate = cleanTitle(row.name ?? row.title);
+      if (candidate) title = candidate;
     } else if (driver === "myflicker-jsonl") {
       if (row.type === "custom-title") {
         const generatedTitle = row.meta?.generatedTitle;
-        const candidate = generatedTitle ?? row.customTitle ?? row.custom_title ?? row.title;
-        if (typeof candidate === "string" && candidate.trim()) title = candidate.trim();
+        const candidate = cleanTitle(generatedTitle ?? row.customTitle ?? row.custom_title ?? row.title);
+        if (candidate) title = candidate;
       } else if (!title) {
-        const candidate = row.title ?? row.customTitle ?? row.custom_title;
-        if (typeof candidate === "string" && candidate.trim()) title = candidate.trim();
+        const candidate = cleanTitle(row.title ?? row.customTitle ?? row.custom_title);
+        if (candidate) title = candidate;
       }
     } else if (driver === "agy-jsonl" && !title) {
-      const candidate = row.title ?? row.custom_title ?? row.customTitle;
-      if (typeof candidate === "string" && candidate.trim()) title = candidate.trim();
+      const candidate = cleanTitle(row.title ?? row.custom_title ?? row.customTitle);
+      if (candidate) title = candidate;
     }
 
     let turn = null;
@@ -261,7 +267,7 @@ async function readJsonlSession(provider, sessionRef, sourceRef, driver, stat, f
 
   for (const turn of pendingTurns) {
     if (driver === "codex-jsonl" && hasCodexUserEvent && turn.role === "user" && turn.source !== "event") continue;
-    const text = trimmed(turn.text);
+    const text = turn.role === "user" ? stripInjectedContext(turn.text) : trimmed(turn.text);
     if (!text) continue;
     if (turn.key && seen.has(turn.key)) {
       const existing = seen.get(turn.key);
@@ -284,7 +290,7 @@ async function readJsonlSession(provider, sessionRef, sourceRef, driver, stat, f
     sessionId = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(name)?.[1] ?? sessionId;
   }
   if ((driver === "pi-jsonl" || driver === "myflicker-jsonl") && !title) title = firstMessage || null;
-  const effectiveTitle = driver === "codex-jsonl" ? fallbackTitle || rolloutTitle || null : title || null;
+  const effectiveTitle = driver === "codex-jsonl" ? cleanTitle(fallbackTitle) || rolloutTitle || null : title || null;
   return {
     key: `${provider.id}|${sessionRef}`,
     provider: provider.id,
@@ -586,10 +592,14 @@ async function readSession(provider, descriptor, stat) {
     ? await readJsonlSession(provider, descriptor.sessionRef, descriptor.transcriptRef, driver, stat, fallback.cwd, fallback.title)
     : null;
   const databaseData = data ? null : await readAgyDatabase(descriptor.profileRoot, descriptor.id);
-  const turns = data ? null : databaseData.turns;
+  const turns = data
+    ? null
+    : databaseData.turns
+      .map((turn) => ({ role: turn.role, text: turn.role === "user" ? stripInjectedContext(turn.text) : turn.text }))
+      .filter((turn) => turn.text);
   const cwd = await normalizedCwd(data?.cwd ?? databaseData?.cwd ?? fallback.cwd);
   const firstMessage = (data?.turns ?? turns).find((turn) => turn.role === "user")?.text ?? "";
-  const title = data?.title ?? fallback.title ?? (firstMessage || null);
+  const title = data?.title ?? cleanTitle(fallback.title) ?? (firstMessage || null);
   return {
     key: `${provider.id}|${descriptor.sessionRef}`,
     provider: provider.id,
@@ -676,10 +686,11 @@ function codexSidecarChanged(previous, descriptor) {
 }
 
 function syncCodexMetadata(database, previous, descriptor, stat) {
-  const sidecarTitle = descriptor.title ?? null;
+  const rawSidecarTitle = descriptor.title ?? null;
+  const sidecarTitle = cleanTitle(rawSidecarTitle);
   const sidecarUpdatedAt = descriptor.updatedAt == null ? null : Math.trunc(descriptor.updatedAt);
   const rolloutUpdatedAt = previous.rollout_updated_at ?? Math.trunc(stat.mtimeMs);
-  const title = sidecarTitle || previous.rollout_title || null;
+  const title = sidecarTitle || cleanTitle(previous.rollout_title) || null;
   const updatedAt = Math.trunc(Math.max(rolloutUpdatedAt, sidecarUpdatedAt ?? 0));
   const isSkipped = Boolean(previous.is_subagent)
     || (!title && !previous.first_message && !previous.has_rollout_content);
@@ -689,7 +700,7 @@ function syncCodexMetadata(database, previous, descriptor, stat) {
     || previous.updated_at !== updatedAt
     || previous.mtime_ms !== stat.mtimeMs
     || previous.size_bytes !== stat.size
-    || previous.codex_index_title !== sidecarTitle
+    || previous.codex_index_title !== rawSidecarTitle
     || previous.codex_index_updated_at !== sidecarUpdatedAt
     || previous.codex_index_seen !== 1
     || wasSkipped !== isSkipped;
@@ -698,7 +709,7 @@ function syncCodexMetadata(database, previous, descriptor, stat) {
   database.prepare(`
     UPDATE sessions SET title = ?, updated_at = ?, mtime_ms = ?, size_bytes = ?, is_skipped = ?,
       codex_index_title = ?, codex_index_updated_at = ?, codex_index_seen = 1 WHERE key = ?
-  `).run(title, updatedAt, stat.mtimeMs, stat.size, Number(isSkipped), sidecarTitle, sidecarUpdatedAt, previous.key);
+  `).run(title, updatedAt, stat.mtimeMs, stat.size, Number(isSkipped), rawSidecarTitle, sidecarUpdatedAt, previous.key);
 
   if (!wasSkipped && isSkipped) {
     database.prepare("DELETE FROM sessions_fts WHERE rowid = ?").run(previous.rowid);
@@ -740,8 +751,10 @@ async function indexSessionsNow({ appHome = DEFAULT_APP_HOME(), home = os.homedi
           const previous = existing.get(key);
           const requiresCodexMetadataMigration = previous && provider.history.driver === "codex-jsonl"
             && previous.codex_index_seen !== 1;
+          const requiresContextSanitization = previous
+            && (POLLUTED_CONTEXT_RE.test(previous.title ?? "") || POLLUTED_CONTEXT_RE.test(previous.first_message ?? ""));
           const unchanged = previous && previous.mtime_ms === stat.mtimeMs && previous.size_bytes === stat.size
-            && !requiresCodexMetadataMigration;
+            && !requiresCodexMetadataMigration && !requiresContextSanitization;
           if (unchanged && provider.history.driver === "codex-jsonl" && codexSidecarChanged(previous, descriptor)) {
             seen.add(key);
             stats[syncCodexMetadata(database, previous, descriptor, stat)] += 1;
@@ -893,6 +906,7 @@ export async function searchSessions({ query = "", cwd, provider = "all", limit 
       cwd: row.cwd,
       title: row.title,
       snippet: resultSnippet(row, terms),
+      updatedAt: row.updated_at,
     }));
   } finally {
     database.close();

@@ -57,6 +57,7 @@ export default class Search extends View {
   }
 
   createInput(value = this.query) {
+    this.input?.release?.();
     const input = InputState.new({ placeholder: this.inputPlaceholder() });
     this.input = input;
     if (value) input.set_value(value);
@@ -497,7 +498,7 @@ export default class Search extends View {
       : this.mode === "content"
         ? (this.total ? `${this.total}${this.total >= MAX_MATCHES ? "+" : ""} 条 · ${this.groups.length} 个文件` : "")
         : this.mode === "live" ? `${this.sessions.live.length} 个活动会话` : `${this.sessions.archived.length} 个历史会话`;
-    const localResults = v_flex().id("wb-results").flex_1().min_h(0).min_w(0).overflow_y_scrollbar().track_scroll(this.scroll).gap(1)
+    const localResults = v_flex().id("wb-results").w_full().flex_1().min_h(0).min_w(0).overflow_y_scrollbar().track_scroll(this.scroll).gap(1)
       .when(files, (e) => e
         .when(Boolean(this.recent) && this.results.length > 0, (x) => x.child(div().px(10).pt(2).pb(4).text_size(10.5).font_semibold().text_color(t.dim).child("最近打开")))
         .children(this.results.map((entry, index) => this.fileRow(entry, index, t)))
@@ -526,7 +527,7 @@ export default class Search extends View {
         }))
         .when(!this.groups.length, (x) => x.child(div().p(10).text_color(t.dim).child(this.status ?? (this.query.trim() ? "没有匹配的内容" : "输入内容开始搜索")))));
     const body = isSessionMode(this.mode) ? this.sessions.render(null, { theme: t, mode: this.mode }) : localResults;
-    return v_flex().id("wb-search").track_focus(this.handle).size_full().min_w(0).min_h(0).p(12).gap(8).bg(t.popover).text_color(t.foreground).text_size(13)
+    return v_flex().id("wb-search").track_focus(this.handle).size_full().min_w(0).min_h(0).overflow_hidden().p(12).gap(8).bg(t.popover).text_color(t.foreground).text_size(13)
       .on_key_down((event, cx) => this.keyDown(event, cx))
       .child(h_flex().id("wb-search-modes").h(27).flex_none().gap(5).items_center()
         .child(this.tab("files", "文件", t))

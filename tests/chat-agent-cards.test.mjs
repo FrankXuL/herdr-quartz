@@ -279,12 +279,22 @@ test("agent phase and step lists follow new tail items until the person scrolls 
     return handle;
   } };
   const isAtBottom = new Function(`${extractFunction(mainSource, "scrollAtBottom")}; return scrollAtBottom;`)();
-  const ScrollHarness = new Function("ScrollHandle", "scrollAtBottom", `return class {\n${[
-    "trackedScroll", "scrollWheel", "pruneScrolls",
-  ].map((name) => extractMethod(mainSource, name)).join("\n")}\n};`)(FakeScrollHandle, isAtBottom);
+  const ScrollHarness = new Function("ScrollHandle", "scrollAtBottom", "defaultOpen", `return class {\n${[
+    "syncAgentScrolls", "trackedScroll", "scrollWheel", "pruneScrolls",
+  ].map((name) => extractMethod(mainSource, name)).join("\n")}\n};`)(FakeScrollHandle, isAtBottom, defaultOpen);
   const chat = new ScrollHarness();
   chat.groupScrolls = new Map();
   chat.agentStepsScrolls = new Map();
+  chat.groups = new Map();
+  chat.expanded = new Set(["kids:agent"]);
+  chat.store = { items: [{ id: "agent", kind: "tool", status: "running", detail: { type: "agent" } }] };
+  chat.chatRows = () => [{
+    id: "phase",
+    kind: "group",
+    agentPhase: true,
+    items: [{ id: "a1", kind: "tool", status: "running", detail: { type: "agent" } }],
+  }];
+  chat.syncAgentScrolls();
 
   let stopped = 0, notified = 0;
   const cx = { stop_propagation() { stopped++; }, notify() { notified++; } };

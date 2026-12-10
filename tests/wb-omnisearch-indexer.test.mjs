@@ -562,3 +562,52 @@ test("Codex sidecar titles override rollout labels and empty sessions follow tit
   assert.equal(restoredTitle[0].title, "Empty Restored Label");
   assert.equal((await stat(emptyRollout)).atimeMs, 0, "adding a title to a cached empty session must not reread the rollout");
 });
+
+test("archive indexer strips injected context blocks, heals polluted cached rows, and returns updatedAt", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "wb-omnisearch-sanitize-home-"));
+  const appHome = await mkdtemp(path.join(os.tmpdir(), "wb-omnisearch-sanitize-app-"));
+  t.after(async () => Promise.all([
+    rm(home, { recursive: true, force: true }),
+    rm(appHome, { recursive: true, force: true }),
+  ]));
+
+  const cwd = path.join(home, "repo");
+  await mkdir(cwd);
+  const claudeDir = path.join(home, ".claude", "projects", cwd.replace(/[^A-Za-z0-9]/g, "-"));
+  const piDir = path.join(home, ".pi", "agent", "sessions", "--sanitized--");
+  await Promise.all([mkdir(claudeDir, { recursive: true }), mkdir(piDir, { recursive: true })]);
+  const claudeFile = path.join(claudeDir, "claude-reminder.jsonl");
+  const piFile = path.join(piDir, "pi-clean.jsonl");
+  await writeFile(claudeFile, jsonl(
+    { type: "user", cwd, message: { role: "user", content: "<system-reminder>\nSecret hook\n</system-reminder>\n\nHow do I optimize SQLite?" } },
+    { type: "assistant", message: { id: "a1", role: "assistant", content: "Use WAL mode." } },
+  ));
+  await writeFile(piFile, jsonl(
+    { type: "session", id: "pi-clean", cwd, name: "Clean session" },
+    { type: "message", message: { role: "user", content: "Clean user prompt" } },
+  ));
+  const oldMtime = new Date("2020-01-01T00:00:00Z");
+  await Promise.all([claudeFile, piFile].map((file) => utimes(file, oldMtime, oldMtime)));
+
+  const initial = await searchSessions({ appHome, home, env: {}, query: "" });
+  const claudeRow = initial.find((row) => row.sessionRef === claudeFile);
+  assert.equal(typeof claudeRow.updatedAt, "number");
+  assert.equal(claudeRow.title, null);
+  assert.equal(claudeRow.snippet, "How do I optimize SQLite?");
+  assert.doesNotMatch(claudeRow.snippet, /<system-reminder>/i);
+  assert.deepEqual(await searchSessions({ appHome, home, env: {}, query: "Secret hook" }), []);
+
+  // Simulate an older DB row already poisoned with <system-reminder>, while piFile stays clean.
+  const sqlite = await import("node:sqlite");
+  const database = new sqlite.DatabaseSync(path.join(appHome, "data", "quartz", "omnisearch.db"));
+  database.prepare("UPDATE sessions SET title = ?, first_message = ? WHERE session_ref = ?")
+    .run("<system-reminder>poisoned</system-reminder>", "<system-reminder>poisoned</system-reminder>", claudeFile);
+  database.close();
+  await Promise.all([claudeFile, piFile].map((file) => markUnread(file, oldMtime.getTime())));
+
+  const healed = await searchSessions({ appHome, home, env: {}, query: "optimize SQLite" });
+  assert.equal(healed.length, 1);
+  assert.doesNotMatch(healed[0].title ?? "", /system-reminder/i);
+  assert.doesNotMatch(healed[0].snippet, /system-reminder/i);
+  assert.equal((await stat(piFile)).atimeMs, 0, "clean cached sessions are not reread during poisoned-row healing");
+});

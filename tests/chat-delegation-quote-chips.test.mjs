@@ -332,7 +332,7 @@ test("a completed Delegation Run never auto-attaches its result or dispatches a 
   assert.equal(sent.length, 1, "only the user's dispatch is sent");
   assert.deepEqual(composer.quotes, [], "a completed run never attaches itself to the composer");
   assert.equal(composer.value, "", "no automatic Primary Agent review turn is composed");
-  assert.match(mainSource, /new DelegationController\(\{[\s\S]*?onChange: \(\) => \{ this\.debug\.mark\(\); cx\.notify\(\); \}/,
+  assert.match(mainSource, /new DelegationController\(\{[\s\S]*?onChange: \(\) => \{ (?:this\.syncAgentScrolls\(\); )?this\.debug\.mark\(\); cx\.notify\(\); \}/,
     "the view's delegation subscription only repaints; it never attaches a quote or dispatches a turn");
 });
 

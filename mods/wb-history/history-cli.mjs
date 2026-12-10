@@ -101,6 +101,17 @@ function trimText(value, max) {
   return `${text.slice(0, max - 1).trimEnd()}…`;
 }
 
+const INJECTED_CONTEXT_BLOCK_RE = /<(system-reminder|CONTEXT_SUMMARY|SYSTEM_MESSAGE|user-prompt-submit-hook)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi;
+const UNCLOSED_LEADING_CONTEXT_RE = /^\s*<(system-reminder|CONTEXT_SUMMARY|SYSTEM_MESSAGE|user-prompt-submit-hook)(?:\s[^>]*)?>[\s\S]*$/i;
+
+export function stripInjectedContext(value) {
+  let text = String(value ?? "");
+  if (!text) return "";
+  text = text.replace(INJECTED_CONTEXT_BLOCK_RE, "\n");
+  if (UNCLOSED_LEADING_CONTEXT_RE.test(text)) return "";
+  return text.replace(/\n{3,}/g, "\n\n").trim();
+}
+
 function mergeAssistantText(previous, next) {
   if (!previous) return next;
   if (!next || previous === next || previous.startsWith(next)) return previous;
@@ -197,6 +208,8 @@ export function parseClaudeTurn(row) {
     const command = /^<command-name>\/?([^<]*)<\/command-name>[\s\S]*?(?:<command-args>([\s\S]*?)<\/command-args>)?/.exec(text.trim());
     if (command) text = `/${command[1].trim()}${command[2]?.trim() ? ` ${command[2].trim()}` : ""}`;
     if (/^<local-command-(?:stdout|stderr|caveat)>/.test(text.trim()) || /^\[Request interrupted by user/.test(text.trim())) return null;
+    text = stripInjectedContext(text);
+    if (!text) return null;
     return { role: "user", text };
   }
   if (row.type === "assistant") {
@@ -260,7 +273,7 @@ function codexUserText(value) {
     previous = text;
     text = text.replace(leadingTemplate, "");
   } while (text !== previous);
-  return text.trim();
+  return stripInjectedContext(text);
 }
 
 function codexUserTurn(value, metadata) {
@@ -319,8 +332,8 @@ async function readCodexMeta(file) {
 
 function stripAgyUserRequest(text) {
   const match = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/.exec(text);
-  if (match) return match[1].trim();
-  return text.trim();
+  if (match) return stripInjectedContext(match[1]);
+  return stripInjectedContext(text);
 }
 
 export function parseAgyTurn(row) {
@@ -358,7 +371,8 @@ export function parsePiTurn(row) {
   if (row.type !== "message") return null;
   const message = object(row.message) ?? {};
   if (!["user", "assistant"].includes(message.role)) return null;
-  const text = textOf(message.content ?? row.content).trim();
+  const raw = textOf(message.content ?? row.content);
+  const text = message.role === "user" ? stripInjectedContext(raw) : raw.trim();
   return text ? { role: message.role, text, key: typeof message.responseId === "string" ? `pi:${message.responseId}` : null } : null;
 }
 
@@ -402,7 +416,8 @@ async function readPiSessionMeta(file) {
 export function parseMyFlickerTurn(row) {
   if (row.type !== "message" || !["user", "assistant"].includes(row.role)
     || row.isMeta === true || row.isCompactSummary === true) return null;
-  const text = (typeof row.text === "string" ? row.text : textOf(row.content)).trim();
+  const raw = typeof row.text === "string" ? row.text : textOf(row.content);
+  const text = row.role === "user" ? stripInjectedContext(raw) : raw.trim();
   if (!text) return null;
   const id = row.messageId ?? row.uuid ?? row.id;
   return { role: row.role, text, key: typeof id === "string" ? `myflicker:${id}` : null };

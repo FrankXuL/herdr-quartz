@@ -216,11 +216,37 @@ function chatPlacementMap(layout, appTree) {
   return result;
 }
 
+const isNoisyHostTitle = (value) => /^herdr-chat-host\b/i.test(value) || /^[^\s@]+@[^\s:]+:(?:~|\/)/.test(value);
+const isGenericShellName = (value) => /^(?:zsh|bash|fish|sh|tcsh|csh|terminal)$/i.test(value);
+
+function shortShellTitle(value) {
+  const match = /^[^\s@]+@[^\s:]+:(.+)$/.exec(String(value ?? "").trim());
+  if (!match) return null;
+  const raw = match[1].trim().replace(/\/+$/, "");
+  if (!raw || raw === "~") return "~";
+  const parts = raw.split("/").filter(Boolean);
+  if (!parts.length) return "/";
+  return parts.slice(-2).join("/");
+}
+
+function cleanLiveTitle({ info, listed, placement, provider }) {
+  const infoTitle = nonempty(info?.title);
+  if (infoTitle && !isNoisyHostTitle(infoTitle)) return infoTitle;
+  const listedTitle = nonempty(listed?.title);
+  if (listedTitle && !isNoisyHostTitle(listedTitle)) return listedTitle;
+  const tabName = nonempty(placement?.tab);
+  if (tabName && !isGenericShellName(tabName)) return tabName;
+  const shortShell = shortShellTitle(infoTitle ?? listedTitle ?? "");
+  if (shortShell) return shortShell;
+  return tabName ?? nonempty(placement?.space) ?? nonempty(listed?.agent) ?? provider ?? "";
+}
+
 function composeRow({ listed, info, placement, provider, identity = null, output = "", index = 0 }) {
   const labels = object(info?.labels) ?? object(listed?.labels) ?? {};
-  const title = nonempty(info?.title) ?? nonempty(listed?.title) ?? nonempty(placement?.name) ?? nonempty(listed?.agent) ?? "";
+  const title = cleanLiveTitle({ info, listed, placement, provider });
   const space = placement?.space || nonempty(labels["herdr.space"]) || "";
   const tab = placement?.tab || nonempty(labels["herdr.tab"]) || "";
+  const cwd = terminalCwd(listed, info);
   const sessionId = identity?.sessionId ?? null;
   const sessionRef = identity?.sessionRef ?? null;
   const status = placement?.placementStatus ?? nonempty(info?.status) ?? nonempty(listed?.status) ?? "";
@@ -236,6 +262,7 @@ function composeRow({ listed, info, placement, provider, identity = null, output
     ...(placement?.pane ? { pane: placement.pane } : {}),
     agent: provider ?? nonempty(placement?.app) ?? nonempty(listed.agent) ?? "",
     ...(provider ? { provider } : {}),
+    ...(cwd ? { cwd } : {}),
     title,
     snippet: "",
     output,
@@ -323,14 +350,22 @@ function queryScore(row, query) {
   return total;
 }
 
+const isNoiseLine = (line) => /^herdr-chat-host\b/i.test(line)
+  || /^[─━═┄┈┌┐└┘├┤┬┴┼╭╮╰╯│┃▲▼▸▾•·_\-=*~\s]+$/.test(line);
+
 function snippetFor(output, query) {
   const text = String(output ?? "").trim();
   if (!text) return "";
   const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   if (!lines.length) return "";
+  const meaningful = lines.filter((line) => !isNoiseLine(line));
+  const pool = meaningful.length ? meaningful : lines;
   const terms = normalizeText(query).trim().split(/\s+/).filter(Boolean);
-  const matching = terms.length ? lines.find((line) => terms.some((term) => normalizeText(line).includes(term))) : null;
-  const line = matching ?? lines[0];
+  const matching = terms.length
+    ? pool.find((line) => terms.some((term) => normalizeText(line).includes(term)))
+      ?? (pool !== lines ? lines.find((line) => terms.some((term) => normalizeText(line).includes(term))) : null)
+    : null;
+  const line = matching ?? (terms.length ? pool[0] : pool.at(-1));
   if (line.length <= MAX_SNIPPET_CHARS) return line;
   const normalized = normalizeText(line);
   const at = terms.map((term) => normalized.indexOf(term)).filter((index) => index >= 0).sort((a, b) => a - b)[0] ?? 0;
@@ -490,7 +525,11 @@ async function resolveTuiIdentity({ listed, info, placement, row, env, appHome, 
 function outputText(value) {
   const text = String(value ?? "")
     .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "")
+    .replace(/\u001b[@-Z\\-_]/g, "")
     .replace(/\r/g, "")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
+    .replace(/\n{3,}/g, "\n\n")
     .trim();
   return text.length > MAX_OUTPUT_CHARS ? text.slice(-MAX_OUTPUT_CHARS) : text;
 }
