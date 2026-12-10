@@ -103,11 +103,62 @@ export function parseQuotedMessage(text) {
   return { quotes, instruction: quotes.length ? rest.trim() : source };
 }
 
+// ---- Approvals --------------------------------------------------------------
+//
+// A Delegated Session's host blocks on `state.dialog` while it needs the person.
+// A permission request can be answered right in the Delegation Run card (the
+// card asks through `DelegationController.answer`); every other dialog
+// (questions, input, editor, select, confirm) is answered in the Peek dialog.
+
+const PERMISSION_KINDS = new Set(["allow", "allow_always", "deny", "other"]);
+
+function answerChoice(choice) {
+  const kind = PERMISSION_KINDS.has(choice?.kind) ? choice.kind : "other";
+  return {
+    id: String(choice?.id ?? ""),
+    kind,
+    label: String(choice?.label ?? choice?.id ?? "Choose"),
+    ...(choice?.description ? { description: String(choice.description) } : {}),
+  };
+}
+
+// The permission dialog a host is blocked on, as a card needs it: the question
+// and the choices its host accepts. Null for any other dialog method.
+export function permissionDialog(dialog) {
+  if (!dialog || dialog.method !== "permission") return null;
+  const choices = (dialog.choices ?? []).map(answerChoice).filter((choice) => choice.id);
+  if (!choices.length) return null;
+  return {
+    id: String(dialog.id),
+    title: String(dialog.title ?? ""),
+    message: typeof dialog.message === "string" ? dialog.message : "",
+    choices,
+  };
+}
+
+// Any dialog a host waits on, as the timeline needs it to point at Peek.
+export function waitingDialog(dialog) {
+  if (!dialog) return null;
+  return { id: String(dialog.id), method: String(dialog.method ?? "input"), title: String(dialog.title ?? "") };
+}
+
+// Which Delegated Session each Chat's DelegationController owns, so a Peek
+// dialog (a separate view) can mark its session promoted on the parent's
+// controller: promotion detaches it from the parent Chat's close cleanup.
+const controllers = new Map();
+
+export function markDelegationPromoted(sessionId) {
+  const controller = controllers.get(sessionId);
+  return controller ? controller.markPromoted(sessionId) : false;
+}
+
 function errorText(error) {
   if (typeof error === "string") return error;
   if (error && typeof error.message === "string") return error.message;
   return String(error);
 }
+
+const sameDialog = (a, b) => (a?.id ?? null) === (b?.id ?? null) && (a?.method ?? null) === (b?.method ?? null);
 
 function abortError(message) {
   const error = new Error(message);
@@ -126,11 +177,12 @@ function deferred() {
 // dispatched into it; runs stay in the parent timeline after the session closes
 // so completed snapshots survive an explicit Close.
 export class DelegationController {
-  constructor({ installedProviders, startHost, now = Date.now, onChange = () => {}, shutdownTimeout = 5000 }) {
+  constructor({ installedProviders, startHost, now = Date.now, onChange = () => {}, openTab = null, shutdownTimeout = 5000 }) {
     this.installedProviders = installedProviders;
     this.startHost = startHost;
     this.now = now;
     this.onChange = onChange;
+    this.openTab = openTab;
     this.shutdownTimeout = shutdownTimeout;
     this.runs = [];
     this.runById = new Map();
@@ -176,6 +228,70 @@ export class DelegationController {
     return session && session.status === "open" ? { id: session.id, provider: session.provider, ordinal: session.ordinal, label: session.label } : null;
   }
 
+  // What a card and the Peek dialog need to know about one Delegated Session:
+  // where its warm host listens, and whether it still waits on the person.
+  sessionState(id) {
+    const session = this.sessions.get(id);
+    if (!session) return null;
+    return {
+      id: session.id,
+      provider: session.provider,
+      label: session.label,
+      status: session.status,
+      promoted: session.promoted,
+      terminal: session.host?.address ?? null,
+      dialog: session.dialog,
+      waiting: session.waiting,
+    };
+  }
+
+  // Where to attach a Peek dialog: the warm host's terminal, so the dialog
+  // reads the same continuous history the next Delegation Run continues.
+  peek(id) {
+    const session = this.sessions.get(id);
+    if (!session || session.status !== "open") return null;
+    return { chat: session.id, provider: session.provider, terminal: session.host?.address ?? null };
+  }
+
+  // Answer the permission request a Delegated Session's host blocks on, over the
+  // host's dialog-answer protocol. The host clears `state.dialog` itself.
+  async answer(id, { choice, message } = {}) {
+    const session = this.sessions.get(id);
+    if (!session) throw new Error(`Unknown Delegated Session: ${id}`);
+    if (session.status !== "open") throw abortError("The Delegated Session is closed");
+    const dialog = session.dialog;
+    if (!dialog) throw new Error("The Delegated Session is not waiting for approval");
+    const picked = dialog.choices.find((candidate) => candidate.id === choice);
+    if (!picked) throw new Error(`Unknown approval choice: ${choice}`);
+    const host = session.host;
+    if (!host) throw new Error("The Delegated Session has no running host");
+    const reason = typeof message === "string" ? message.trim() : "";
+    await host.answer({ dialog: dialog.id, choice: picked.id, ...(reason ? { message: reason } : {}) });
+    return true;
+  }
+
+  // Promote a Delegated Session into an independent Chat tab: its host stays
+  // underneath its parent (closing the tab leaves it running), and `promoted`
+  // detaches it from the parent Chat's close cleanup and from the `@` list.
+  // A session is only promoted while its host is warm: the tab attaches to it.
+  async promote(id) {
+    const session = this.sessions.get(id);
+    if (!session || session.status !== "open") return { ok: false, reason: "closed" };
+    const terminal = session.host?.address ?? null;
+    if (!terminal) return { ok: false, reason: "starting" };
+    const wasPromoted = session.promoted;
+    session.promoted = true;
+    this.onChange(this.runs);
+    try {
+      await this.openTab({ chat: session.id, terminal, provider: session.provider, label: session.label });
+    } catch (error) {
+      session.promoted = wasPromoted;
+      this.onChange(this.runs);
+      throw error;
+    }
+    return { ok: true, chat: session.id, terminal, provider: session.provider };
+  }
+
   #newSession(provider) {
     const ordinal = (this.nextByProvider.get(provider) ?? 0) + 1;
     this.nextByProvider.set(provider, ordinal);
@@ -185,9 +301,11 @@ export class DelegationController {
       id, provider, ordinal, label,
       status: "open", promoted: false,
       host: null, starting: null, runIds: [],
+      dialog: null, waiting: null,
     };
     this.sessions.set(id, session);
     this.sessionOrder.push(session);
+    controllers.set(id, this);
     return session;
   }
 
@@ -237,6 +355,7 @@ export class DelegationController {
     const run = {
       id, ts, sessionId: session.id, provider: session.provider, label: session.label,
       text, images, mode, status: "starting", progress: null, result: null, error: null,
+      terminal: null, dialog: null, waiting: null,
       stopRequested: false, stopPromise: null,
     };
     this.runs.push(run);
@@ -246,6 +365,7 @@ export class DelegationController {
 
     try {
       const host = await this.#hostFor(session);
+      run.terminal = host.address ?? null;
       if (run.stopRequested) {
         await this.#stopRun(session, run);
         throw abortError("Delegation stopped before sending");
@@ -299,6 +419,7 @@ export class DelegationController {
   }
 
   #applyUpdate(session, update = {}, runId = null) {
+    if (Object.hasOwn(update, "dialog")) this.#setDialog(session, update.dialog);
     const run = runId ? this.runById.get(runId) : this.#latestRun(session);
     if (!run) return;
     this.#updateRun(run, update);
@@ -307,7 +428,40 @@ export class DelegationController {
   #setStatus(run, status) {
     if (TERMINAL.has(run.status) || run.status === status) return;
     run.status = status;
+    if (TERMINAL.has(status)) {
+      run.dialog = null;
+      run.waiting = null;
+      // Nothing of that session runs any more: no card may still answer a dialog.
+      const session = this.sessions.get(run.sessionId);
+      if (session && !this.#latestRun(session)) {
+        session.dialog = null;
+        session.waiting = null;
+      }
+    }
     this.onChange(this.runs);
+  }
+
+  // Which Delegated Run card carries the host's dialog, and whether that card
+  // can answer it inline (a permission request) or must point at Peek (any
+  // other question). Only the session's running run is the one waiting.
+  #setDialog(session, dialog) {
+    const permission = permissionDialog(dialog);
+    const waiting = permission ? { id: permission.id, method: "permission", title: permission.title } : waitingDialog(dialog);
+    let changed = !sameDialog(session.dialog, permission) || !sameDialog(session.waiting, waiting);
+    session.dialog = permission;
+    session.waiting = waiting;
+    const target = this.#latestRun(session);
+    for (const id of session.runIds) {
+      const run = this.runById.get(id);
+      if (!run) continue;
+      const mine = run === target ? permission : null;
+      const pending = run === target ? waiting : null;
+      if (sameDialog(run.dialog, mine) && sameDialog(run.waiting, pending)) continue;
+      run.dialog = mine;
+      run.waiting = pending;
+      changed = true;
+    }
+    if (changed) this.onChange(this.runs);
   }
 
   #updateRun(run, update = {}) {
@@ -372,17 +526,24 @@ export class DelegationController {
     return true;
   }
 
-  // Reserved for #5: a promoted session becomes an independent tab and is
-  // detached from the parent Chat's close cleanup.
+  // A promoted session becomes an independent tab and is detached from the
+  // parent Chat's close cleanup. The Peek dialog's own ↗ Open as tab marks the
+  // parent's controller through `markDelegationPromoted`.
   markPromoted(id) {
     const session = this.sessions.get(id);
-    if (session) session.promoted = true;
-    return Boolean(session);
+    if (!session) return false;
+    if (!session.promoted) {
+      session.promoted = true;
+      this.onChange(this.runs);
+    }
+    return true;
   }
 
   async #shutdownSession(session) {
     if (session.status === "closed") return;
     session.status = "closed";
+    session.dialog = null;
+    session.waiting = null;
     const starting = session.starting;
     if (starting) await starting.catch(() => {});
     const host = session.host;
@@ -392,6 +553,8 @@ export class DelegationController {
       const run = this.runById.get(id);
       if (!run) continue;
       run.sessionClosed = true;
+      run.dialog = null;
+      run.waiting = null;
       if (!TERMINAL.has(run.status)) this.#setStatus(run, "stopped");
     }
   }
@@ -408,6 +571,9 @@ export class DelegationController {
   close() {
     if (this.closed) return this.closePromise ?? Promise.resolve();
     this.closed = true;
+    for (const session of this.sessionOrder) {
+      if (controllers.get(session.id) === this) controllers.delete(session.id);
+    }
     const sessions = this.sessionOrder.filter((session) => session.status === "open" && !session.promoted);
     this.closePromise = Promise.all(sessions.map((session) => this.#shutdownSession(session))).then(() => undefined);
     return this.closePromise;

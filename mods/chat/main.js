@@ -34,7 +34,7 @@ import { getDoc, hideHost, locate } from "./hostpane.js";
 import { SHORTCUTS, actionName, chordOf, errors as keyErrors, keyHint, loadShortcuts, shortcuts, withKey } from "./shortcuts.js";
 import { keepKeys } from "./keymap.js";
 import { Connection, NotTaken, delegationAdapter, readConfig, readRegistry, registeredHost, runsHost } from "./connection.js";
-import { DelegationController, QUOTE_HEADER, composeOutgoingMessage, parseQuotedMessage, quoteChipFromReply, quoteChipFromDelegationRun } from "./delegation.js";
+import { DelegationController, QUOTE_HEADER, composeOutgoingMessage, markDelegationPromoted, parseQuotedMessage, quoteChipFromReply, quoteChipFromDelegationRun } from "./delegation.js";
 import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
 import { findMatches, stepMatch } from "./find.js";
@@ -110,6 +110,24 @@ function findRowTop(rows, id, timeline) {
   let top = 0;
   for (let i = 0; i < at; i++) top += timeline.h(rows[i]);
   return top;
+}
+
+// A chat in a tab of `space`, or the tab already showing it. `subagent` is the chat's host terminal: it stays
+// paneless under its parent, so closing that tab (which ends its panes' terminals) leaves the host running.
+async function openChatTab({ chat, subagent, provider, cwd, name, space }) {
+  let open = null;
+  try {
+    open = modPanes(await readDoc(), MOD).find((x) => x.props?.chat === chat && x.props?.subagent && panes().some((p) => p.pane === x.pane));
+  } catch {}
+  if (open) {
+    run("tab.select", { id: open.tab });
+    run("pane.focus", { pane: open.pane });
+    return `tab ${open.tab} already has it`;
+  }
+  const title = name || chat;
+  run("tab.new", { name: title.length > 32 ? title.slice(0, 31) + "…" : title, ...(space ? { space } : {}), mod: MOD,
+    props: { chat, subagent, ...(provider ? { provider } : {}), ...(cwd ? { cwd } : {}) } });
+  return `new tab in ${space ?? "the focused space"}`;
 }
 
 export default class HerdrChat extends View {
@@ -215,6 +233,7 @@ export default class HerdrChat extends View {
           cwd: () => this.cwd ?? this.store.state.cwd ?? home(),
           parentTerminal: () => this.conn.hostTerminal()?.address ?? this.conn.started?.address ?? null,
         }),
+        openTab: (target) => this.openDelegationTab(target),
         onChange: () => { this.debug.mark(); cx.notify(); },
       });
     }
@@ -1808,6 +1827,69 @@ export default class HerdrChat extends View {
     });
   }
 
+  // Inline Allow / Deny on a blocked Delegation Run card: the choice travels
+  // over the delegated host's own dialog-answer protocol.
+  answerDelegation(sessionId, choice, cx) {
+    if (!sessionId || !choice) return;
+    cx.spawn(async (cx) => {
+      try {
+        await this.delegation.answer(sessionId, { choice });
+      } catch (e) {
+        this.flash(`Answer approval: ${message(e)}`, cx);
+      }
+      this.debug.mark();
+      cx.notify();
+    });
+  }
+
+  // What a card may know about one Delegated Session (its warm terminal, and
+  // whether it was promoted into a tab of its own).
+  delegationSession(sessionId) {
+    return sessionId ? this.delegation?.sessionState(sessionId) ?? null : null;
+  }
+
+  // Peek: the Delegated Session in Herdr's dialog over this Chat, attached to
+  // its warm host, so the full multi-run history, tool logs and diffs show and
+  // its footer controls tune the same session the next Delegation Run uses.
+  peekDelegation(sessionId, cx) {
+    if (!sessionId) return;
+    const target = this.delegation?.peek(sessionId);
+    if (!target?.terminal) return this.flash("That Delegated Session isn't running yet", cx);
+    openOverlay({ mod: MOD, kind: "dialog", width: 0.8, height: 0.8, props: {
+      chat: target.chat,
+      peek: target.terminal,
+      ...(target.provider ? { provider: target.provider } : {}),
+      ...(this.cwd ? { cwd: this.cwd } : {}),
+    } });
+    this.lastPeek = target;
+    this.debug.mark();
+    cx.notify();
+  }
+
+  // Open as Tab from a Delegation Run card. DelegationController.promote marks
+  // the session promoted first, so the parent Chat's close never ends it.
+  promoteDelegation(sessionId, cx) {
+    if (!sessionId) return;
+    cx.spawn(async (cx) => {
+      try {
+        const opened = await this.delegation.promote(sessionId);
+        if (!opened.ok) this.flash(opened.reason === "starting" ? "That Delegated Session is still starting" : "That Delegated Session can't open as a tab", cx);
+      } catch (e) {
+        this.flash(`Open as tab: ${message(e)}`, cx);
+      }
+      this.debug.mark();
+      cx.notify();
+    });
+  }
+
+  // The tab a promoted Delegated Session lives in, next to this Chat: the tab
+  // opens in the space that shows it, not in whatever happens to be focused.
+  openDelegationTab({ chat, terminal, provider, label }) {
+    const me = this.myPane();
+    const space = spaces().find((sp) => sp.tabs.some((x) => x.id === me?.tab))?.id ?? null;
+    return openChatTab({ chat, subagent: terminal, provider, cwd: this.cwd, name: label, space });
+  }
+
   // Quote on a Primary Agent reply: a Quote Chip in the composer, never the
   // reply's full text pasted into the input.
   quoteReply(it, cx) {
@@ -2426,19 +2508,13 @@ export default class HerdrChat extends View {
     const space = parent?.labels?.["herdr.space"] ?? spaces().find((sp) => sp.tabs.some((x) => x.id === ptab))?.id ?? focused()?.space ?? null;
     const name = k?.name || this.displayName();
     const provider = this.store.state.provider ?? this.conn.provider ?? this.provider ?? null;
+    // A promoted Delegated Session detaches from its parent Chat: mark it before
+    // the tab opens so the parent's close cleanup never ends it, and so it
+    // leaves the parent's `@` list.
+    if (this.sub) markDelegationPromoted(this.chat);
     cx.spawn(async (cx) => {
-      let open = null;
-      try {
-        open = modPanes(await readDoc(), MOD).find((x) => x.props?.chat === this.chat && x.props?.subagent && panes().some((p) => p.pane === x.pane));
-      } catch {}
-      if (open) {
-        run("tab.select", { id: open.tab });
-        run("pane.focus", { pane: open.pane });
-      } else {
-        run("tab.new", { name: name.length > 32 ? name.slice(0, 31) + "…" : name, ...(space ? { space } : {}), mod: MOD,
-          props: { chat: this.chat, subagent: this.sub, ...(provider ? { provider } : {}), ...(this.cwd ? { cwd: this.cwd } : {}) } });
-      }
-      this.log(`open as tab: ${open ? `tab ${open.tab} already has it` : `new tab in ${space ?? "the focused space"}`}`);
+      const where = await openChatTab({ chat: this.chat, subagent: this.sub, provider, cwd: this.cwd, name, space });
+      this.log(`open as tab: ${where}`);
       this.closePeek();
       this.debug.mark();
       cx.notify();
@@ -2502,7 +2578,8 @@ export default class HerdrChat extends View {
       expanded: [...this.expanded], full: [...this.full.keys()],
       sticky: this.timeline.sticky, top: Math.round(this.timeline.top), viewH: this.timeline.viewH, scale: uiScale(), rowsAt: this.timeline.rowsAt(), shown: this.timeline.shown,
       composer: { text: this.composer.value, pills: this.composer.tokens().map((x) => ({ ...x.range, id: x.token.id, label: x.token.label ?? null })), cursor: this.composer.cursor, message: this.composer.message(), chips: this.composer.chips.map((c) => c.path), pending: this.composer.chips.filter((c) => c.pending).length, chipImages: this.composer.chips.map((c) => homeRel(c.path, appHome())), chipSizes: this.composer.chips.map((c) => c.size), recoveries: this.composer.recoveries.map(({ id, status, kind, provider, label, text, images }) => ({ id, status, kind, provider, label, text, images: images.map((im) => im.path) })), focused: this.composer.focused, context: this.composer.context(), history: this.composer.history ? this.composer.history.i : null },
-      delegationRuns: (this.delegation?.runs ?? []).map(({ id, ts, provider, label, status, progress, result, error }) => ({ id, ts, provider, label, status, progress, result, error })),
+      delegationRuns: (this.delegation?.runs ?? []).map(({ id, ts, provider, label, status, progress, result, error, sessionId, terminal, dialog, waiting, sessionClosed }) => ({ id, ts, provider, label, status, progress, result, error, sessionId, terminal, dialog, waiting, sessionClosed, ...(sessionId ? { session: this.delegation.sessionState(sessionId) } : {}) })),
+      lastPeek: this.lastPeek ?? null,
       menu: m ? { kind: m.kind, query: m.query, start: m.start ?? null, sel: m.sel, top: m.top ?? 0, count: m.items.length,
         items: m.items.slice(0, 12).map((x) => (typeof x === "string" ? x : x.kind === "provider" ? x.label : x.name)) } : null,
       picker: this.picker ? pickerDump(this.picker) : null,
@@ -2704,6 +2781,10 @@ export default class HerdrChat extends View {
       setSvgHover: (key, on, cx) => this.setSvgHover(key, on, cx), groupOpen: (id) => this.groups.get(id),
       stopDelegation: (id, cx) => this.stopDelegation(id, cx),
       closeDelegation: (id, cx) => this.closeDelegation(id, cx),
+      answerDelegation: (id, choice, cx) => this.answerDelegation(id, choice, cx),
+      delegationSession: (id) => this.delegationSession(id),
+      peekDelegation: (id, cx) => this.peekDelegation(id, cx),
+      promoteDelegation: (id, cx) => this.promoteDelegation(id, cx),
       quoteReply: (it, cx) => this.quoteReply(it, cx), quoteDelegation: (run, cx) => this.quoteDelegation(run, cx),
       groupAnim: (id) => this.groupAnims.get(id) ?? null, groupMeasured: (id, h, cx) => this.groupMeasured(id, h, cx),
       modelName: (m) => this.modelName(m), showCost: this.caps()?.cost !== false,

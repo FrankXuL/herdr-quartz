@@ -392,6 +392,22 @@ function group(r, c) {
 
 const DELEGATION_STATUS = { starting: "Starting", running: "Working", completed: "Completed", stopped: "Stopped", failed: "Failed" };
 
+// A blocked Delegated Session's approval buttons: Allow / Deny as the host
+// offered them, sent back over its dialog-answer protocol.
+function approvalButton(run, ch, c) {
+  const t = c.t;
+  const allow = ch.kind === "allow" || ch.kind === "allow_always";
+  const deny = ch.kind === "deny";
+  return h_flex().id(`delegation-choice-${run.id}-${ch.id}`).flex_none().h(24).px(9).items_center().rounded(6)
+    .border_1().border_color(allow ? t.solid : deny ? alpha(t.ansi1, 0.45) : t.input)
+    .bg(allow ? t.solid : deny ? alpha(t.ansi1, 0.14) : t.raised)
+    .text_color(allow ? t.solid_foreground : deny ? t.ansi1 : t.foreground)
+    .text_size(11.5).font_medium().cursor_pointer().hover((s) => s.opacity(0.88))
+    .tooltip(ch.description ?? ch.label)
+    .on_click((_e, cx) => { cx.stop_propagation(); c.answerDelegation?.(run.sessionId, ch.id, cx); })
+    .child(ch.label);
+}
+
 function progressText(progress) {
   if (typeof progress === "string") return progress;
   if (!progress || typeof progress !== "object") return "";
@@ -405,7 +421,9 @@ function detailText(value) {
 }
 
 // A dispatched run keeps a compact timeline card; its final output is folded
-// until opened, and Stop always targets this run id alone.
+// until opened, and Stop always targets this run id alone. A run whose host
+// blocks on a permission request highlights and answers Allow / Deny in place;
+// any other question, and the full history, opens in the Peek dialog.
 export function delegation(r, c) {
   const run = r.run;
   const t = c.t;
@@ -414,26 +432,61 @@ export function delegation(r, c) {
   const active = run.status === "starting" || run.status === "running";
   const hasDetail = run.result != null || run.error != null;
   const progress = progressText(run.progress);
-  const status = DELEGATION_STATUS[run.status] ?? run.status ?? "Queued";
-  const statusColor = run.status === "failed" ? t.ansi1 : active ? t.working : run.status === "stopped" ? t.dim : t.ansi2;
+  const dialog = run.dialog ?? null;
+  const waiting = dialog ? null : run.waiting ?? null;
+  const blocked = Boolean(dialog || waiting);
+  const status = blocked ? "Needs you" : DELEGATION_STATUS[run.status] ?? run.status ?? "Queued";
+  const statusColor = blocked ? t.blocked : run.status === "failed" ? t.ansi1 : active ? t.working : run.status === "stopped" ? t.dim : t.ansi2;
   const label = run.label || PROVIDER_NAMES[run.provider] || run.provider || "Agent";
+  const session = c.delegationSession?.(run.sessionId) ?? null;
+  const promoted = Boolean(session?.promoted);
+  // The live session state wins: a closed session's host is gone, whatever its run recorded.
+  const terminal = session ? session.terminal : run.terminal ?? null;
+  const peekable = Boolean(run.sessionId) && !run.sessionClosed;
+  const promotable = peekable && Boolean(terminal) && !promoted;
   // A finished run's result or error that actually has text can be quoted back
   // by hand: the Delegation Run never injects itself (ADR-0002).
   const quotableText = [run.result, run.error].map((value) => detailText(value).trim()).find(Boolean) ?? "";
   const quotable = Boolean(quotableText) && !active;
   const head = h_flex().id(`delegation-${run.id}`).h(34).px(10).gap(8).items_center()
+    .when(peekable, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => c.peekDelegation?.(run.sessionId, cx)))
     .child(providerIcon(run.provider, 14))
     .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(t.foreground).child(label))
     .child(div().flex_none().text_size(11.5).text_color(statusColor).child(status))
+    .when(promoted, (e) => e.child(div().id(`delegation-promoted-${run.id}`).flex_none().text_size(10.5).text_color(t.dim).child("in a tab")))
     .when(quotable, (e) => e.child(h_flex().id(`delegation-quote-${run.id}`).flex_none().px(7).h(22).items_center().rounded(6)
       .cursor_pointer().text_size(11.5).text_color(t.accent).hover((s) => s.bg(t.hover)).tooltip("Quote this result back into the composer")
       .child("Quote back").on_click((_e, cx) => { cx.stop_propagation(); c.quoteDelegation(run, cx); })))
-    .when(Boolean(run.sessionId) && !run.sessionClosed, (e) => e.child(h_flex().id(`delegation-close-${run.id}`).flex_none().px(7).h(22).items_center().rounded(6)
+    .when(peekable, (e) => e.child(h_flex().id(`delegation-peek-${run.id}`).flex_none().px(7).h(22).items_center().rounded(6)
+      .cursor_pointer().text_size(11.5).text_color(t.dim).hover((s) => s.bg(t.hover)).tooltip("Open this Delegated Session's full history in Peek")
+      .child("Peek").on_click((_e, cx) => { cx.stop_propagation(); c.peekDelegation?.(run.sessionId, cx); })))
+    .when(promotable, (e) => e.child(h_flex().id(`delegation-tab-${run.id}`).flex_none().px(7).h(22).items_center().rounded(6)
+      .cursor_pointer().text_size(11.5).text_color(t.dim).hover((s) => s.bg(t.hover)).tooltip("Promote this Delegated Session into its own Chat tab")
+      .child("↗ Tab").on_click((_e, cx) => { cx.stop_propagation(); c.promoteDelegation?.(run.sessionId, cx); })))
+    .when(peekable, (e) => e.child(h_flex().id(`delegation-close-${run.id}`).flex_none().px(7).h(22).items_center().rounded(6)
       .cursor_pointer().text_size(11.5).text_color(t.dim).hover((s) => s.bg(t.hover)).child("Close")
       .on_click((_e, cx) => { cx.stop_propagation(); c.closeDelegation?.(run.sessionId, cx); })))
     .when(active, (e) => e.child(h_flex().id(`delegation-stop-${run.id}`).flex_none().px(7).h(22).items_center().rounded(6)
       .cursor_pointer().text_size(11.5).text_color(t.ansi1).hover((s) => s.bg(t.hover)).child("Stop")
       .on_click((_e, cx) => { cx.stop_propagation(); c.stopDelegation(run.id, cx); })));
+  // The host wants a tool run: the question and its choices, in place.
+  const approval = dialog ? v_flex().id(`delegation-approval-${run.id}`).px(10).pb(8).gap(6)
+    .child(h_flex().gap(5).items_center().text_size(11.5).text_color(t.blocked)
+      .child(icon("shield", 11))
+      .child(div().min_w(0).flex_1().truncate().child(dialog.title || "Approval needed")))
+    .when(Boolean(dialog.message), (e) => e.child(div().text_size(11.5).line_height("17px").text_color(t.muted).max_h(80).overflow_hidden().child(dialog.message)))
+    .child(h_flex().gap(6).flex_wrap().children(dialog.choices.map((ch) => approvalButton(run, ch, c)))) : null;
+  // Any other question (questions, input, editor, select, confirm) needs the
+  // whole Peek dialog: the card only says the session waits.
+  const question = waiting ? h_flex().id(`delegation-waiting-${run.id}`).px(10).pb(8).gap(8).items_center().text_size(11.5).text_color(t.blocked)
+    .child(icon("help", 11))
+    .child(div().min_w(0).flex_1().truncate().child(waiting.title || "The agent asks"))
+    .child(h_flex().id(`delegation-peek-waiting-${run.id}`).flex_none().h(24).px(9).items_center().rounded(6)
+      .cursor_pointer().border_1().border_color(alpha(t.blocked, 0.45)).bg(t.raised).text_color(t.foreground)
+      .hover((s) => s.opacity(0.88)).tooltip("Answer this question in the Peek dialog")
+      .on_click((_e, cx) => { cx.stop_propagation(); c.peekDelegation?.(run.sessionId, cx); })
+      .child("Answer in Peek")) : null;
   // The dispatched prompt may carry Quote Chips. Show its instruction as the
   // card's summary, and the quotes as compact chips that expand on demand,
   // instead of letting the raw serialized blocks flood the timeline.
@@ -464,8 +517,11 @@ export function delegation(r, c) {
     .child(div().text_size(12.5).line_height("19px").text_color(t.foreground)
       .child(prose(`delegation-result-${run.id}`, detailText(run.result), c.openLink))));
   return v_flex().rounded(10).overflow_hidden().border_1()
-    .border_color(run.status === "failed" ? alpha(t.ansi1, 0.45) : t.border).bg(t.surface)
+    .border_color(blocked ? alpha(t.blocked, 0.6) : run.status === "failed" ? alpha(t.ansi1, 0.45) : t.border)
+    .bg(blocked ? alpha(t.blocked, 0.08) : t.surface)
     .child(head)
+    .when(Boolean(approval), (e) => e.child(approval))
+    .when(Boolean(question), (e) => e.child(question))
     .when(Boolean(summary), (e) => e.child(div().px(10).pb(4).min_w(0).truncate().text_size(11.5).text_color(t.muted).child(summary)))
     .when(Boolean(quoteChips), (e) => e.child(quoteChips))
     .when(Boolean(progress), (e) => e.child(h_flex().px(10).pb(7).gap(6).items_center().text_size(11.5).text_color(t.dim)

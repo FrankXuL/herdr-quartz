@@ -815,3 +815,103 @@ test("a warm session's later run never steals the previous run's assistant resul
   assert.equal(finished[1].result, null, "a tool-only turn must not carry the previous turn's assistant answer");
   host.close();
 });
+
+// One accepted Delegation Run over the real adapter: the prompt is echoed by the
+// host, then provider output accepts it. `seq` starts the patch sequence.
+async function acceptDelegatedRun(controller, runtime, payload, seq = 1) {
+  const sends = () => runtime.link.sent.filter((record) => record.t === "req" && record.op === "send");
+  const before = sends().length;
+  const dispatch = controller.dispatch(payload);
+  await until(() => sends().length > before, "the delegated send request");
+  runtime.link.push([
+    { t: "patch", seq, state: { phase: "working" }, upsert: [{ id: `user-${seq}`, kind: "user", text: payload.text, source: "composer", ts: 20 + seq }] },
+    { t: "res", id: sends()[before].id, ok: true, data: { disposition: "pending" } },
+  ]);
+  runtime.link.patch(seq + 1, { phase: "working" }, [{ id: `assistant-${seq}`, kind: "assistant", text: "Working", streaming: true }]);
+  const outcome = await settleWithin(dispatch, "the accepted delegated run");
+  assert.equal(outcome.state, "fulfilled", "the delegated host accepted the prompt");
+  return outcome.value;
+}
+
+test("a delegated permission request blocks its card and its approval travels over the delegated socket", async () => {
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const cx = fakeCx(runtime.clock);
+  const adapter = runtime.delegationAdapter({ cx, cwd: "/work/tree", parentTerminal: "t-main" });
+  const controller = new DelegationController({
+    installedProviders: adapter.installedProviders,
+    startHost: adapter.startHost,
+    now: () => runtime.clock.value,
+  });
+  const run = await acceptDelegatedRun(controller, runtime, { provider: "codex", text: "Find the parser" });
+
+  runtime.link.patch(3, {
+    dialog: {
+      id: "dlg-1",
+      method: "permission",
+      title: "Run this command?",
+      message: "rg -n parser src",
+      choices: [
+        { id: "allow", kind: "allow", label: "Allow once" },
+        { id: "deny", kind: "deny", label: "Deny" },
+      ],
+    },
+    dialogsPending: 1,
+  });
+  await until(() => controller.runs[0].dialog, "the permission dialog to reach the card");
+  assert.deepEqual(controller.runs[0].dialog.choices.map((choice) => [choice.id, choice.kind, choice.label]), [
+    ["allow", "allow", "Allow once"],
+    ["deny", "deny", "Deny"],
+  ], "the card renders the choices its delegated host actually offered");
+  assert.deepEqual(controller.sessionState(run.sessionId).dialog, controller.runs[0].dialog);
+
+  const answering = controller.answer(run.sessionId, { choice: "allow" });
+  await until(() => request(runtime.link, "dialog_answer"), "the approval to reach the host");
+  const answerReq = request(runtime.link, "dialog_answer");
+  assert.deepEqual({ dialog: answerReq.dialog, choice: answerReq.choice, message: answerReq.message }, {
+    dialog: "dlg-1", choice: "allow", message: undefined,
+  }, "the inline Allow answers the host's own dialog id over its own socket");
+  runtime.link.respond(answerReq.id);
+  assert.equal(await answering, true);
+
+  runtime.link.patch(4, { dialog: null, dialogsPending: 0 });
+  await until(() => controller.runs[0].dialog === null, "the answered dialog to clear");
+  assert.equal(controller.sessionState(run.sessionId).dialog, null, "the host cleared its dialog, and so does the card");
+
+  const closing = controller.close();
+  await until(() => request(runtime.link, "shutdown"), "the graceful shutdown request");
+  runtime.link.respond(request(runtime.link, "shutdown").id);
+  await closing;
+});
+
+test("the Peek dialog attaches to the very host the next Delegation Run is sent through", async () => {
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const cx = fakeCx(runtime.clock);
+  const adapter = runtime.delegationAdapter({ cx, cwd: "/work/tree", parentTerminal: "t-main" });
+  const controller = new DelegationController({
+    installedProviders: adapter.installedProviders,
+    startHost: adapter.startHost,
+    now: () => runtime.clock.value,
+  });
+  const first = await acceptDelegatedRun(controller, runtime, { provider: "codex", text: "First" });
+  const peek = controller.peek(first.sessionId);
+
+  // Herdr's Peek dialog is the chat view of this Delegated Session (its chat id)
+  // attached to this terminal: one host, so its footer controls — model,
+  // thinking level, permission mode — tune what later Delegation Runs get.
+  assert.deepEqual(peek, { chat: first.sessionId, provider: "codex", terminal: "t-parent child" });
+  const argv = runtime.started[0];
+  assert.equal(argv[argv.indexOf("--name") + 1], peek.chat,
+    "the host the Peek dialog attaches to is the session's own chat, not a new one");
+
+  const second = await acceptDelegatedRun(controller, runtime, { sessionId: first.sessionId, text: "Second" }, 3);
+  assert.equal(runtime.started.length, 1, "the later Delegation Run reuses the host the Peek dialog attaches to");
+  assert.equal(second.terminal, peek.terminal);
+  assert.equal(controller.peek(first.sessionId).terminal, peek.terminal);
+  assert.equal(runtime.link.sent.filter((record) => record.t === "req" && record.op === "send").length, 2,
+    "both runs travel over that one delegated host's socket");
+
+  const closing = controller.close();
+  await until(() => request(runtime.link, "shutdown"), "the graceful shutdown request");
+  runtime.link.respond(request(runtime.link, "shutdown").id);
+  await closing;
+});
