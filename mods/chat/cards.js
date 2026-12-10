@@ -16,6 +16,7 @@ import { blocks, copyButton, diffView, outputBox, prose, textDiff } from "./rich
 import { cardLive, defaultOpen, groupCards, groupSummary, latestAgentTool } from "./rows.js";
 import { SPACE } from "./space.js";
 import { QUOTE_HEADER, parseQuotedMessage, quoteChipLabel } from "./delegation.js";
+import { commandChips, fileTarget, latestActionLabel, searchChips } from "./tool-format.js";
 
 const MAX_LINES = 400;
 
@@ -26,6 +27,75 @@ function mono(text, c, color, size = 12) {
 }
 
 const asLines = (text) => (text ?? "").replace(/\n$/, "").split("\n").map((l) => [{ text: l }]);
+
+// ── Reading hierarchy: semantic phase tiles, the left timeline rail and the
+// fading edges of a live scroll window (Monocode's phase_tile.rs). ──
+
+const PHASE_ICON = {
+  agent: "bot", edit: "pencil", search: "search", bash: "terminal", read: "file-text", thinking: "sparkles", generic: "wrench",
+};
+
+const PHASE_COLOR = { agent: "accent", edit: "working", search: "accent", bash: "muted", read: "dim", thinking: "dim", generic: "muted" };
+
+const phaseColor = (type, t) => t[PHASE_COLOR[type] ?? "muted"] ?? t.muted;
+
+// A soft 20 px square standing for a phase's dominant kind. `toggle`: the phase
+// folds, so the tile turns into a chevron while it is hovered or open; running
+// always wins and shows a small spinner. A pinned phase (agentPhase) has no
+// fold control, so it keeps its semantic glyph.
+function phaseTile(id, type, c, { open = false, hovered = false, running = false, toggle = false } = {}) {
+  const color = phaseColor(type, c.t);
+  let glyph;
+  if (running) glyph = spinner(11, color);
+  else if (toggle && (hovered || open)) glyph = icon(open ? "chevron-down" : "chevron-right", 12).text_color(color);
+  else glyph = icon(PHASE_ICON[type] ?? "wrench", 12).text_color(color);
+  return div().id(id).flex_none().size(20).rounded(6).flex().items_center().justify_center().bg(alpha(color, 0.14)).child(glyph);
+}
+
+// The steps under a phase hang off its tile's centre: a hairline rail, then the
+// cards, their rows only a breath apart.
+function railBody(el, c) {
+  return el.ml(9).pl(14).border_l_1().border_color(alpha(c.t.border, 0.7));
+}
+
+// A phase's running summary breathes softly; settled history stays quiet.
+function breathe(el, running) {
+  return running ? el.loop("opacity", { from: 0.55, to: 1, period: 1400 }) : el;
+}
+
+// How much room a scroll handle has left on each side, from the last layout.
+function scrollRoom(handle) {
+  if (!handle) return { up: false, down: false };
+  try {
+    const offset = handle.offset() ?? { y: 0 };
+    const content = handle.content_size() ?? { height: 0 };
+    const viewport = handle.viewport_size() ?? { height: 0 };
+    const y = offset.y ?? 0;
+    return { up: y > 0.5, down: y + (viewport.height ?? 0) < (content.height ?? 0) - 0.5 };
+  } catch {
+    return { up: false, down: false };
+  }
+}
+
+// A background→transparent gradient strip, painted with the real GPUI
+// Background.linear_gradient through the render context. Never binds a pointer
+// handler, so it cannot eat a click or a wheel.
+function fadeBar(c, id, angle) {
+  if (!c.fade) return null;
+  const bg = c.t.background ?? c.t.surface;
+  const el = c.fade(angle, alpha(bg, 1), alpha(bg, 0));
+  return el ? el.id(id).absolute().left(0).right(0).h(18) : null;
+}
+
+// A live scroll window: the body plus a top and a bottom fade, each drawn only
+// while there is still content past that edge.
+function liveScroll(body, c, key, handle) {
+  const room = scrollRoom(handle);
+  const top = room.up ? fadeBar(c, `${key}-fade-top`, 180)?.top(0) : null;
+  const bottom = room.down ? fadeBar(c, `${key}-fade-bottom`, 0)?.bottom(0) : null;
+  if (!top && !bottom) return body;
+  return div().relative().child(body).children([top, bottom].filter(Boolean));
+}
 
 // A row of the timeline (rows.js) → its element, before the column wrapper.
 // Rows carry no vertical padding of their own: `r.gap` (space.js) is the
@@ -243,12 +313,11 @@ export function thinking(it, c) {
         ? div().flex_none().text_color(t.muted).child(label).loop("opacity", { from: 0.35, to: 1, period: 1400 })
         : div().flex_none().child(label))
       .when(secs != null, (e) => e.child(div().flex_none().text_color(t.dim).child(`${secs}s`))))
-    .when(open, (e) => e.child(div().ml(9).mt(2).mb(6).pl(14).border_l_1().border_color(t.border).text_size(13).line_height("20px")
-      .text_color(t.dim).italic().child(prose(`th-${it.id}`, it.text || " ", c.openLink))));
+    .when(open && Boolean(it.text?.trim()), (e) => e.child(div().ml(9).mt(2).mb(6).pl(14).border_l_1().border_color(t.border).text_size(13).line_height("20px")
+      .text_color(t.dim).italic().child(prose(`th-${it.id}`, it.text, c.openLink))));
 }
 
 const TOOL_ICON = { bash: "terminal", read: "file-text", edit: "pencil", write: "file-plus", search: "search", web: "globe", agent: "bot", generic: "wrench" };
-const VERB = { read: "Read", edit: "Edit", write: "Write" };
 
 export function statusIcon(status, t, size = 13) {
   if (status === "running" || status === "pending") return spinner(size - 1, t.working);
@@ -257,8 +326,24 @@ export function statusIcon(status, t, size = 13) {
   return icon("check", size).text_color(t.ansi2);
 }
 
+// A settled tool keeps no trophy: only work in flight and failures earn a mark.
+function toolStatus(status, t) {
+  if (status === "running" || status === "pending") return spinner(11, t.working);
+  if (status === "error") return icon("x", 12).text_color(t.ansi1);
+  if (status === "declined") return icon("ban", 11).text_color(t.blocked);
+  return null;
+}
+
 function chip(text, color, t) {
   return div().flex_none().h(18).px(6).rounded(6).flex().items_center().text_size(11).text_color(color).bg(alpha(color, 0.13)).child(text);
+}
+
+// A quiet foreground capsule: the one shape search patterns and paths wear.
+function softChip(text, c, { leading = null, mono = true } = {}) {
+  const t = c.t;
+  return h_flex().flex_none().h(22).px(7).gap(5).items_center().rounded(6).bg(alpha(t.foreground, 0.06)).text_size(11)
+    .text_color(t.muted).children([leading ? icon(leading, 10).text_color(t.dim) : null,
+      div().max_w(220).truncate().when(mono, (e) => e.font_family(c.mono)).child(text)].filter(Boolean));
 }
 
 // The line a file tool opens at: read's offset, the edit's first hunk.
@@ -268,55 +353,88 @@ export function lineOf(d) {
   return 1;
 }
 
-// A tool's one-line title, detail-aware: "$ cmd", "Read <path link> :10-40",
-// "mcp server · tool". `it`: a tool item, or a permission dialog's `tool`.
+// Where a file tool pointed: a verb, then the path as a light capsule that still
+// opens the editor at its line. `it`: a tool item, or a permission dialog's `tool`.
+function fileTitle(it, d, c, target, t) {
+  const shown = shortPath(d.path, c.cwd);
+  const line = lineOf(d);
+  const rest = (it.title ?? "").replace(/^\S+\s+/, "").slice(String(d.path).length);
+  // When the title already carries a range (":12-40"), the trailing text owns
+  // the line suffix: the capsule must not append a second one.
+  const carriesRange = /^\s*:/.test(rest);
+  return h_flex().flex_1().min_w(0).gap(6).items_center()
+    .child(div().flex_none().text_size(12).text_color(t.muted).child(target.verb))
+    .child(h_flex().id(`path-${it.id}`).flex_none().min_w(0).h(22).px(7).gap(2).items_center().rounded(6)
+      .bg(alpha(t.foreground, 0.06)).text_color(t.foreground).cursor_pointer()
+      .hover((s) => s.bg(alpha(t.foreground, 0.12)).text_color(t.accent)).tooltip(`Open ${shown}`)
+      .on_click((_e, cx) => { cx.stop_propagation(); c.openFile(d.path, line, cx); })
+      .child(div().truncate().font_family(c.mono).text_size(12).child(shown))
+      .when(line > 1 && !carriesRange, (e) => e.child(div().font_family(c.mono).text_size(10.5).text_color(t.dim).child(`:${line}`))))
+    .when(Boolean(rest) && !/^\s*$/.test(rest), (e) => e.child(div().flex_none().font_family(c.mono).text_size(11.5).text_color(t.dim).child(rest.trim())));
+}
+
+// A tool's one-line title, detail-aware: short shell chips, search capsules, a
+// file target, or the raw name. `it`: a tool item, or a permission dialog's `tool`.
 export function toolTitle(it, d, c) {
   const t = c.t;
-  if (VERB[d.type] && d.path) {
-    const rest = (it.title ?? "").replace(/^\S+\s+/, "").slice(String(d.path).length);
-    const shown = shortPath(d.path, c.cwd);
-    return h_flex().flex_1().min_w(0).gap(6).items_center()
-      .child(div().flex_none().text_size(12.5).text_color(t.muted).child(VERB[d.type]))
-      .child(div().id(`path-${it.id}`).min_w(0).truncate().font_family(c.mono).text_size(12.5).text_color(t.foreground).cursor_pointer()
-        .hover((s) => s.text_color(t.accent).text_decoration_1()).tooltip(`Open ${shown}`)
-        .on_click((_e, cx) => { cx.stop_propagation(); c.openFile(d.path, lineOf(d), cx); })
-        .child(shown))
-      .when(Boolean(rest) && !/^\s*$/.test(rest), (e) => e.child(div().flex_none().font_family(c.mono).text_size(12).text_color(t.dim).child(rest.trim())));
-  } else {
-    return div().flex_1().min_w(0).truncate().font_family(c.mono).text_size(12.5).text_color(t.foreground).child(it.title || it.name);
+  const target = fileTarget(d);
+  if (target) return fileTitle(it, d, c, target, t);
+  if (d.type === "bash") {
+    const { chips, more } = commandChips(d.command ?? it.title ?? "", 3);
+    if (chips.length) {
+      return h_flex().flex_1().min_w(0).gap(6).items_center().overflow_hidden()
+        .children(chips.map((cmd) => softChip(cmd, c)))
+        .when(more > 0, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`+${more}`)));
+    }
   }
+  if (d.type === "search") {
+    const { chips, more } = searchChips(d, 2);
+    if (chips.length) {
+      return h_flex().flex_1().min_w(0).gap(6).items_center().overflow_hidden()
+        .children(chips.map((pattern) => softChip(pattern, c, { leading: "search" })))
+        .when(more > 0, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`+${more}`)));
+    }
+  }
+  return div().flex_1().min_w(0).truncate().font_family(c.mono).text_size(12).text_color(t.foreground).child(it.title || it.name);
 }
 
 export const toolIcon = (d) => TOOL_ICON[d?.type] ?? "wrench";
 
+// A tool, as a compact 24 px semantic row: no frame, no trophy when done. A
+// click still opens its body in a light tinted well; running keeps a short tail.
 export function tool(it, c) {
   const t = c.t;
   const d = it.detail ?? { type: "generic", tool: it.name };
   if (d.type === "agent") return agentCard(it, d, c);
   const open = c.expanded.has(it.id);
-  const title = toolTitle(it, d, c);
-  const added = d.added ?? null, removed = d.removed ?? null;
-  const head = h_flex().id(`tool-${it.id}`).h(34).px(10).gap(8).items_center().cursor_pointer()
+  const failed = it.status === "error";
+  const declined = it.status === "declined";
+  const running = it.status === "running" || it.status === "pending";
+  const target = fileTarget(d);
+  const added = target?.added ?? d.added ?? null, removed = target?.removed ?? d.removed ?? null;
+  const title = breathe(div().flex_1().min_w(0).child(toolTitle(it, d, c)), running);
+  const head = h_flex().id(`tool-${it.id}`).h(24).px(2).gap(6).items_center().rounded(6).cursor_pointer()
     .hover((s) => s.bg(t.hover)).on_click((_e, cx) => c.toggle(it.id, cx))
-    .child(icon(TOOL_ICON[d.type] ?? "wrench", 13).text_color(t.dim))
+    .child(icon(TOOL_ICON[d.type] ?? "wrench", 12).text_color(failed ? t.ansi1 : declined ? t.blocked : t.dim))
     .child(title)
-    .when(d.type === "edit" && (added != null || removed != null), (e) => e.child(h_flex().flex_none().gap(6).font_family(c.mono).text_size(11.5)
+    .when(d.type === "edit" && (added != null || removed != null), (e) => e.child(h_flex().flex_none().gap(5).font_family(c.mono).text_size(11)
       .child(div().text_color(t.ansi2).child(`+${added ?? 0}`)).child(div().text_color(t.ansi1).child(`−${removed ?? 0}`))))
     .when(d.type === "bash" && d.exitCode != null && d.exitCode !== 0, (e) => e.child(chip(`exit ${d.exitCode}`, t.ansi1, t)))
-    .when(it.durationMs != null && it.durationMs >= 100, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(it.durationMs))))
-    .child(statusIcon(it.status, t));
+    .when(it.durationMs != null && it.durationMs >= 100, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child(duration(it.durationMs))))
+    .children([toolStatus(it.status, t)].filter(Boolean));
   let body = null;
-  if (open) body = toolBody(it, d, c);
-  else if (it.status === "running" && it.output) {
+  if (open) body = div().pl(20).pt(2).pr(2).child(toolBody(it, d, c));
+  else if (running && it.output) {
     // Running: the output's last lines, so a long command shows life.
     const lines = it.outputLines?.length ? it.outputLines.slice(-4) : asLines(it.output).slice(-4);
-    body = div().border_t_1().border_color(c.line).px(10).py(6).child(outputBox(`${it.id}-tail`, lines, c, { color: t.dim }));
+    body = div().pl(20).pt(2).pr(2).child(div().rounded(8).bg(t.surface).border_1().border_color(alpha(t.border, 0.5)).px(10).py(6)
+      .child(outputBox(`${it.id}-tail`, lines, c, { color: t.dim })));
   }
-  return v_flex().rounded(10).overflow_hidden().border_1()
-    .border_color(it.status === "error" ? alpha(t.ansi1, 0.45) : it.status === "declined" ? alpha(t.blocked, 0.45) : t.border).bg(t.surface)
+  return v_flex().rounded(6)
+    .when(failed || declined, (e) => e.bg(alpha(failed ? t.ansi1 : t.blocked, 0.06)))
     .child(head).children(body ? [body] : [])
-    .when(it.status === "declined", (e) => e.child(div().border_t_1().border_color(c.line).px(10).py(5).text_size(11.5).text_color(t.blocked).child("Declined: not run")))
-    .children(it.images?.length ? [div().px(10).pb(10).child(images(it.images, it.imageSizes, it.id, c))] : []);
+    .when(declined, (e) => e.child(div().pl(20).py(2).text_size(11).text_color(t.blocked).child("Declined: not run")))
+    .children(it.images?.length ? [div().pl(20).pb(6).child(images(it.images, it.imageSizes, it.id, c))] : []);
 }
 
 // A bash command in full, wrapped: "$ <command>" (a tool card's body, a permission card's command).
@@ -331,7 +449,7 @@ function toolBody(it, d, c) {
   const fullText = c.full.get(it.id);
   const out = fullText ?? it.output ?? "";
   const truncated = it.outputTruncated && fullText == null;
-  const box = v_flex().border_t_1().border_color(c.line).px(10).py(8).gap(8).max_w_full();
+  const box = v_flex().mt(2).rounded(8).bg(t.surface).border_1().border_color(alpha(t.border, 0.5)).px(10).py(8).gap(8).max_w_full();
   const parts = [];
   if (d.type === "bash") {
     parts.push(commandLine(d.command, c));
@@ -358,35 +476,40 @@ function toolBody(it, d, c) {
   return box.children(parts);
 }
 
-// A work group: one summary row; open, its cards (6 px apart). The running
-// group shows its live card; a finished one is closed unless it failed.
+// A work group: a semantic phase tile and a summary row; open, its cards hang
+// off a hairline rail, only a few px apart. The running group shows its live
+// card; a finished one is closed unless it failed.
 function group(r, c) {
   if (r.agentPhase) return agentPhase(r, c);
   const t = c.t;
   const s = groupSummary(r.items);
   const open = c.groupOpen(r.id) ?? defaultOpen(r);
+  const hovered = Boolean(c.groupHovered?.(r.id));
   const members = groupCards(r, open, c.children);
-  const head = h_flex().id(`grp-${r.id}`).h(30).px(6).gap(7).items_center().rounded(8).cursor_pointer()
+  const head = h_flex().id(`grp-${r.id}`).h(30).px(4).gap(7).items_center().rounded(8).cursor_pointer()
     .text_size(12.5).text_color(t.muted).hover((x) => x.bg(t.hover).text_color(t.foreground))
+    .on_hover((on, cx) => c.setGroupHover?.(r.id, on, cx))
     .on_click((_e, cx) => c.toggle(r.id, cx))
-    .child(icon(open ? "chevron-down" : "chevron-right", 12).text_color(t.dim))
-    .child(div().flex_none().max_w_full().truncate().child(s.text))
+    .child(phaseTile(`phase-tile-${r.id}`, s.dominant, c, { open, hovered, running: s.running, toggle: true }))
+    .child(breathe(div().flex_none().max_w_full().truncate().child(s.text), s.running))
     .when(s.ms != null && s.ms >= 1000 && !s.running, (e) => e.child(div().flex_none().text_size(11.5).text_color(t.dim).child(duration(s.ms))))
-    .child(statusIcon(s.failed ? "error" : s.declined ? "declined" : s.running ? "running" : "done", t, 12));
+    .when(s.failed || s.declined, (e) => e.child(statusIcon(s.failed ? "error" : "declined", t, 12)));
   // Opening and closing animate the cards' height (main.js `groupAnim`):
   // an explicit height that changes once, with a native transition.
   const anim = c.groupAnim(r.id);
   const shownMembers = anim?.target === "close" ? r.items : members;
-  let body = shownMembers.length
-    ? v_flex().id(`grp-cards-${r.id}`).flex_none().gap(SPACE.card).pt(SPACE.card).on_size_change((sz, cx) => c.groupMeasured(r.id, sz.height, cx))
+  let inner = shownMembers.length
+    ? v_flex().id(`grp-cards-${r.id}`).flex_none().gap(3).pt(2).on_size_change((sz, cx) => c.groupMeasured(r.id, sz.height, cx))
       .children(shownMembers.map((m) => (m.kind === "thinking" ? thinking(m, c) : tool(m, c))))
     : null;
-  if (body && open && s.running) {
+  if (inner && open && s.running) {
     const handle = c.groupScroll?.(r.id, shownMembers.length) ?? null;
-    body = body.max_h(260).overflow_y_scroll()
+    const scroller = inner.max_h(260).overflow_y_scroll()
       .when(Boolean(handle), (e) => e.track_scroll(handle))
       .on_scroll_wheel((event, cx) => c.groupWheel?.(r.id, event, cx));
+    inner = liveScroll(scroller, c, `grp-${r.id}`, handle);
   }
+  let body = inner ? railBody(div().pt(2).child(inner), c) : null;
   if (body && anim) {
     const h = anim.step === 0 ? (anim.target === "open" ? 0 : anim.h ?? 0) : anim.target === "open" ? anim.h ?? 0 : 0;
     body = div().id(`grp-body-${r.id}`).overflow_hidden().h(h).opacity(anim.target === "close" && anim.step === 1 ? 0 : 1)
@@ -398,24 +521,26 @@ function group(r, c) {
 }
 
 // Active and failed agent cards stay outside a folded work group. The phase
-// stays visible; a long set of parallel agents scrolls in place.
+// stays visible behind a bot tile; a long set of parallel agents scrolls in
+// place, its edges fading under the live window.
 function agentPhase(r, c) {
   const t = c.t;
   const active = r.items.filter((it) => it.status === "running" || it.status === "pending").length;
   const failed = r.items.some((it) => it.status === "error" || it.status === "declined");
   const label = `${r.items.length} agent${r.items.length === 1 ? "" : "s"}`;
-  const head = h_flex().id(`agent-phase-${r.id}`).h(30).px(6).gap(7).items_center().text_size(12.5).text_color(t.muted)
-    .child(icon("bot", 13).text_color(t.dim))
+  const running = active > 0;
+  const head = h_flex().id(`agent-phase-${r.id}`).h(30).px(4).gap(7).items_center().text_size(12.5).text_color(t.muted)
+    .child(phaseTile(`phase-tile-${r.id}`, "agent", c, { running }))
     .child(div().flex_none().font_medium().child("Agents"))
-    .child(div().flex_none().child(label))
-    .when(active > 0, (e) => e.child(div().flex_none().text_size(11.5).text_color(t.dim).child(`${active} working`)))
-    .when(failed, (e) => e.child(div().flex_none().text_size(11.5).text_color(t.ansi1).child("Needs attention")))
-    .child(statusIcon(failed ? "error" : active ? "running" : "done", t, 12));
-  const handle = active > 0 ? c.groupScroll?.(r.id, r.items.length) ?? null : null;
-  const body = v_flex().id(`agent-phase-body-${r.id}`).max_h(260).overflow_y_scroll().gap(SPACE.card).pt(SPACE.card)
+    .child(div().flex_none().child(running ? `· ${active} working` : label))
+    .when(failed, (e) => e.child(div().flex_none().text_size(11.5).text_color(t.ansi1).child("Needs attention")));
+  const handle = running ? c.groupScroll?.(r.id, r.items.length) ?? null : null;
+  let scroller = v_flex().id(`agent-phase-body-${r.id}`).max_h(260).overflow_y_scroll().gap(3).pt(2)
     .when(Boolean(handle), (e) => e.track_scroll(handle))
     .on_scroll_wheel((event, cx) => c.groupWheel?.(r.id, event, cx))
     .children(r.items.map((it) => tool(it, c)));
+  if (running) scroller = liveScroll(scroller, c, `agent-phase-${r.id}`, handle);
+  const body = railBody(div().pt(2).child(scroller), c);
   return v_flex().child(head).child(body);
 }
 
@@ -582,6 +707,14 @@ function activity(c) {
 
 function notice(it, c) {
   const t = c.t;
+  // A system milestone (context compaction) stands alone: a thin marker and a
+  // faint sentence, never folded into the work around it.
+  if (it.source === "compaction") {
+    return h_flex().id(`notice-${it.id}`).h(24).gap(7).items_center().text_size(11.5).text_color(t.dim)
+      .child(icon("circle-half", 11).text_color(alpha(t.accent, 0.8)))
+      .child(div().flex_1().min_w(0).truncate().text_color(t.muted)
+        .child(it.spans?.length ? spansOrText(it, c, t.muted) : it.text ?? "Context compacted"));
+  }
   const color = it.level === "error" ? t.ansi1 : it.level === "warning" ? t.blocked : t.dim;
   return h_flex().gap(8).items_start().text_size(12)
     .child(div().pt(2).child(icon(it.source === "plan" ? "list-checks" : it.level === "info" ? "info" : "alert", 12).text_color(color)))
@@ -610,70 +743,94 @@ function waitingFor(it) {
   return targets.length ? `Waiting on ${targets.length} agent${targets.length === 1 ? "" : "s"}` : "Waiting on agents";
 }
 
-// A subagent (ToolDetail "agent"): its description, then the steps its run
-// produced (items with `parent` = this card), folded to "N steps" until opened.
+// A subagent (ToolDetail "agent"): a light card, no nested frame, its steps
+// hanging off the phase rail and only a hairline away from each other. An
+// opened card separates the steps it took from the conclusion it reached.
 function agentCard(it, d, c) {
   const t = c.t;
   const kids = (c.children?.get(it.id) ?? []).filter((k) => k.kind !== "assistant" || k.text?.trim());
   const open = c.expanded.has(`kids:${it.id}`);
   const active = it.status === "running" || it.status === "pending";
+  // Only a settled run whose last reply closes the step stream is a conclusion.
+  // A running agent, or an assistant note followed by more tools/thinking, is a
+  // step that stays where it happened.
+  const tail = kids.at(-1) ?? null;
+  const final = !active && tail?.kind === "assistant" && tail.text?.trim() ? tail : null;
+  const steps = final ? kids.filter((k) => k !== final) : kids;
   const latest = latestAgentTool(it, c.children);
   const live = open ? [] : cardLive(it, c.children);
-  const latestMessage = [...kids].reverse().find((k) => k.kind === "assistant" && k.text?.trim());
-  const latestActivity = latest?.title || latest?.name || (live[0]?.kind === "thinking" ? "Thinking…"
-    : live[0]?.kind === "assistant" ? live[0].text ? "Writing…" : "Working…"
+  const latestActivity = latest ? latestActionLabel(latest, latest.detail ?? { type: "generic" })
+    : live[0]?.kind === "thinking" ? "Thinking…" : live[0]?.kind === "assistant" ? live[0].text ? "Writing…" : "Working…"
       : active && d.agentType === "wait" ? waitingFor(it) : active ? "Working…"
-        : latestMessage ? latestMessage.text.replace(/\s+/g, " ").trim().slice(0, 80)
-          : it.status === "error" ? "Failed" : it.status === "declined" ? "Cancelled" : "No tool activity");
+        : final ? final.text.replace(/\s+/g, " ").trim().slice(0, 80)
+          : it.status === "error" ? "Failed" : it.status === "declined" ? "Cancelled" : "No tool activity";
   const elapsed = active ? (Number.isFinite(it.ts) ? Math.max(0, c.now - it.ts) : null) : it.durationMs;
-  const head = h_flex().id(`agent-${it.id}`).h(42).px(10).gap(8).items_center().cursor_pointer()
+  const edge = it.status === "error" ? t.ansi1 : it.status === "declined" ? t.blocked : active ? t.working : t.accent;
+  const brief = d.description || it.title || it.name;
+  const head = h_flex().id(`agent-${it.id}`).h(40).px(9).gap(7).items_center().cursor_pointer().tooltip(brief)
     .hover((s) => s.bg(t.hover)).on_click((_e, cx) => c.toggle(`kids:${it.id}`, cx))
-    .child(icon("bot", 13).text_color(t.dim))
-    .child(div().flex_none().text_size(12.5).text_color(t.muted).child("Agent"))
-    .child(v_flex().flex_1().min_w(0).gap(1)
-      .child(div().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(d.description || it.title || it.name))
+    .child(div().flex_none().w(2).h(22).rounded_full().bg(edge))
+    .child(v_flex().flex_1().min_w(0).gap(2)
+      .child(h_flex().gap(6).items_center().min_w(0)
+        .child(div().min_w(0).truncate().text_size(12.5).font_medium().text_color(t.foreground).child(brief))
+        .when(Boolean(d.agentType), (e) => e.child(chip(d.agentType, t.muted, t))))
       .child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(latestActivity)))
-    .when(Boolean(d.agentType), (e) => e.child(chip(d.agentType, t.muted, t)))
-    .child(h_flex().flex_none().gap(4).items_center().text_size(11.5).text_color(t.dim)
-      .child(plural(kids.length, "step")).child(icon(open ? "chevron-down" : "chevron-right", 11)))
-    .when(elapsed != null && elapsed >= 100, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(elapsed))))
+    .child(h_flex().flex_none().gap(4).items_center().text_size(11).text_color(t.dim)
+      .child(plural(steps.length, "step")).child(icon(open ? "chevron-down" : "chevron-right", 10)))
+    .when(elapsed != null && elapsed >= 100, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child(duration(elapsed))))
     .child(statusIcon(it.status, t));
   let body = null;
-  if (open && kids.length) {
-    body = v_flex().id(`agent-steps-${it.id}`).border_t_1().border_color(c.line).pl(12).pr(8).py(8).gap(6);
-    if (active) {
-      const handle = c.agentStepsScroll?.(it.id, kids.length) ?? null;
-      body = body.max_h(260).overflow_y_scroll()
-        .when(Boolean(handle), (e) => e.track_scroll(handle))
-        .on_scroll_wheel((event, cx) => c.agentStepsWheel?.(it.id, event, cx));
+  if (open && (steps.length || final)) {
+    const pieces = [];
+    if (steps.length) {
+      let list = v_flex().id(`agent-steps-${it.id}`).gap(3)
+        .children(steps.map((k) => (k.kind === "tool" ? tool(k, c) : k.kind === "thinking" ? thinking(k, c)
+          : k.kind === "assistant" ? div().text_size(13).line_height("20px").text_color(t.muted).child(blocks(k, c)) : item(k, c))));
+      if (active) {
+        const handle = c.agentStepsScroll?.(it.id, steps.length) ?? null;
+        const scroller = list.max_h(260).overflow_y_scroll()
+          .when(Boolean(handle), (e) => e.track_scroll(handle))
+          .on_scroll_wheel((event, cx) => c.agentStepsWheel?.(it.id, event, cx));
+        list = liveScroll(scroller, c, `agent-steps-${it.id}`, handle);
+      }
+      pieces.push(railBody(div().pt(2).child(list), c));
     }
-    body = body.children(kids.map((k) => (k.kind === "tool" ? tool(k, c) : k.kind === "thinking" ? thinking(k, c)
-      : k.kind === "assistant" ? div().px(2).text_size(13.5).line_height("20px").child(blocks(k, c)) : item(k, c))));
+    if (final) {
+      pieces.push(v_flex().gap(4).pt(6).border_t_1().border_color(alpha(t.border, 0.6))
+        .child(h_flex().gap(5).items_center().text_size(10.5).text_color(t.dim)
+          .child(icon("corner-up-right", 10)).child("Conclusion"))
+        .child(div().text_size(13).line_height("20px").text_color(t.foreground).child(blocks(final, c))));
+    }
+    body = v_flex().gap(5).px(9).pb(9).children(pieces);
   } else if (live.length) {
-    body = v_flex().border_t_1().border_color(c.line).px(10).py(6).gap(4).children(live.map((k) => liveRow(k, c)));
+    body = v_flex().border_t_1().border_color(alpha(t.border, 0.6)).px(9).py(5).gap(3).children(live.map((k) => liveRow(k, c)));
   }
-  return v_flex().rounded(10).overflow_hidden().border_1().border_color(it.status === "error" ? alpha(t.ansi1, 0.45) : t.border).bg(t.surface)
+  return v_flex().rounded(8).overflow_hidden().border_1()
+    .border_color(alpha(it.status === "error" ? t.ansi1 : t.border, 0.5)).bg(alpha(t.surface, 0.6))
     .child(head).children(body ? [body] : []);
 }
 
-// A step at work inside a folded agent card: a tool's title, or a thinking's seconds.
+// A step at work inside a folded agent card: a tool's semantic label, or a thinking's seconds.
 function liveRow(k, c) {
   const t = c.t;
-  const row = h_flex().gap(8).items_center().text_size(12).text_color(t.dim).child(spinner(11, t.working));
+  const row = h_flex().gap(8).items_center().text_size(11.5).text_color(t.dim).child(spinner(11, t.working));
   if (k.kind === "thinking") return row.child(div().flex_none().text_color(t.muted).child("Thinking…")).child(div().flex_none().child(`${secsSince(k.ts, c)}s`));
-  return row.child(div().flex_1().min_w(0).truncate().font_family(c.mono).child(k.title || k.name));
+  return row.child(div().flex_1().min_w(0).truncate().font_family(c.mono).child(latestActionLabel(k, k.detail ?? { type: "generic" })));
 }
 
-// A subagent's plan (item kind "plan"), replaced in place as it changes.
+// A subagent's plan (item kind "plan"), replaced in place as it changes: a
+// Tasks bar with a capsule progress, then the steps in their own scroll well.
 function plan(it, c) {
   const t = c.t;
   const { done, total } = planProgress(it);
-  return v_flex().rounded(10).border_1().border_color(t.border).bg(t.surface).px(12).py(10).gap(6)
-    .child(h_flex().gap(8).items_center()
-      .child(icon("list-checks", 13).text_color(t.dim))
-      .child(div().flex_1().text_size(12.5).font_medium().text_color(t.foreground).child("Plan"))
-      .child(div().text_size(11.5).text_color(t.dim).child(`${done} of ${total} done`)))
-    .child(planSteps(it, t));
+  const complete = total > 0 && done === total;
+  return v_flex().rounded(10).border_1().border_color(alpha(t.border, 0.6)).bg(t.surface).overflow_hidden()
+    .child(h_flex().px(12).py(9).gap(8).items_center()
+      .child(icon("list-checks", 13).text_color(t.accent))
+      .child(div().flex_1().text_size(12.5).font_medium().text_color(t.foreground).child("Tasks"))
+      .child(h_flex().flex_none().h(20).px(8).items_center().rounded_full()
+        .bg(alpha(complete ? t.ansi2 : t.accent, 0.12)).text_size(11).text_color(complete ? t.ansi2 : t.muted).child(`${done}/${total}`)))
+    .child(div().border_t_1().border_color(alpha(t.border, 0.6)).max_h(320).overflow_y_scroll().px(12).py(8).child(planSteps(it, t)));
 }
 
 // A plan's progress (a subagent's card, or the strip's state.plan): how many

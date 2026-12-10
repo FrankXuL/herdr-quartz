@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import { DelegationController, markDelegationPromoted } from "../mods/chat/delegation.js";
+import { commandChips, fileTarget, latestActionLabel, searchChips, stepLabel } from "../mods/chat/tool-format.js";
 
 const theme = {
   border: "#ddd", surface: "#fff", muted: "#777", foreground: "#111", dim: "#999", working: "#0a0",
@@ -369,6 +370,7 @@ const cardsModule = new Function(
   "plural", "relTime", "shortPath", "skillsOf", "spinner", "thumbnail", "typedText", "unwrapHc", "PROVIDER_NAMES",
   "providerIcon", "blocks", "copyButton", "diffView", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
   "groupCards", "groupSummary", "SPACE", "QUOTE_HEADER", "parseQuotedMessage", "quoteChipLabel",
+  "commandChips", "fileTarget", "latestActionLabel", "searchChips", "stepLabel",
   `${cardsSource.replace(/^import .+\n/gm, "").replace(/^export /gm, "")}\nreturn { row };`,
 ) (
   fakeElement, fakeElement, fakeElement, () => "", (color, amount) => `${color}/${amount}`, (s) => s, String, String, fakeElement,
@@ -379,6 +381,7 @@ const cardsModule = new Function(
   (id, text) => { const el = fakeElement(); el.child(text); return el; }, () => fakeElement(),
   () => [], () => false, () => [], () => ({}), { slot: 20, slotGap: 4, card: 6, lineH: 22 },
   "--- Quote · ", (text) => ({ quotes: [], instruction: text }), () => "",
+  commandChips, fileTarget, latestActionLabel, searchChips, stepLabel,
 );
 
 function render(run, context = {}) {

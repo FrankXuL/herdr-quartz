@@ -12,6 +12,7 @@ import {
   quoteChipFromReply,
   quoteChipLabel,
 } from "../mods/chat/delegation.js";
+import { commandChips, fileTarget, latestActionLabel, searchChips, stepLabel } from "../mods/chat/tool-format.js";
 
 const composerSource = await readFile(new URL("../mods/chat/composer.js", import.meta.url), "utf8");
 const cardsSource = await readFile(new URL("../mods/chat/cards.js", import.meta.url), "utf8");
@@ -156,6 +157,7 @@ const cardsModule = new Function(
   "plural", "relTime", "shortPath", "skillsOf", "spinner", "thumbnail", "typedText", "unwrapHc", "PROVIDER_NAMES",
   "providerIcon", "blocks", "copyButton", "diffView", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
   "groupCards", "groupSummary", "SPACE", "QUOTE_HEADER", "parseQuotedMessage", "quoteChipLabel",
+  "commandChips", "fileTarget", "latestActionLabel", "searchChips", "stepLabel",
   `${moduleBody(cardsSource)}\nreturn { row, delegation: typeof delegation === "undefined" ? null : delegation };`,
 )(
   element, element, element, () => "", () => "#000000", (s) => s, String, String, element,
@@ -165,6 +167,7 @@ const cardsModule = new Function(
   (id, text) => { const el = element(); el.child(text); return el; }, () => element(),
   () => [], () => false, () => [], () => ({}), { slot: 20, slotGap: 4, card: 6, lineH: 22, bubble: { x: 14, y: 8, r: 14 } },
   QUOTE_HEADER, parseQuotedMessage, quoteChipLabel,
+  commandChips, fileTarget, latestActionLabel, searchChips, stepLabel,
 );
 
 function cardContext(extra = {}) {
