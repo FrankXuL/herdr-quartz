@@ -166580,6 +166580,7 @@ var CodexMapper = class {
   /** Child item lifecycle shared by pushed notifications and pulled snapshots. */
   childItems = /* @__PURE__ */ new Map();
   childTurnsCompleted = /* @__PURE__ */ new Set();
+  collabStatuses = /* @__PURE__ */ new Map();
   segments = /* @__PURE__ */ new Map();
   // thread id -> open segment
   tools = /* @__PURE__ */ new Map();
@@ -166594,7 +166595,11 @@ var CodexMapper = class {
   constructor(opts = {}) {
     this.opts = opts;
   }
-  reset(mainThread) {
+  reset(mainThread, emitAll) {
+    const events = this.mainThread
+      ? this.turnCompleted(this.mainThread, { status: "interrupted" })
+      : [];
+    events.push(...this.clearCollabStatuses());
     this.mainThread = mainThread;
     this.childParents.clear();
     this.spawnCalls.clear();
@@ -166606,6 +166611,48 @@ var CodexMapper = class {
     this.planText.clear();
     this.pendingUsage.clear();
     this.usage.clear();
+    if (events.length) emitAll?.(events);
+    return events;
+  }
+  clearCollabStatus(itemId) {
+    const key = `codex-collab:${itemId}`;
+    if (!this.collabStatuses.delete(key)) return [];
+    return [{ type: "status", key, text: null }];
+  }
+  clearCollabStatuses(threadId) {
+    const out = [];
+    for (const [key, owner] of this.collabStatuses) {
+      if (threadId !== void 0 && owner !== threadId) continue;
+      this.collabStatuses.delete(key);
+      out.push({ type: "status", key, text: null });
+    }
+    return out;
+  }
+  setCollabStatus(threadId, itemId, text) {
+    const key = `codex-collab:${itemId}`;
+    this.collabStatuses.set(key, threadId);
+    return { type: "status", key, text };
+  }
+  closeCollabActions(thread, turn) {
+    const status = str4(turn?.status);
+    const note = status === "interrupted" ? "Interrupted." : status === "failed"
+      ? str4(turn?.error?.message) ?? "Parent turn failed before the action result was observed."
+      : "Parent turn ended before the action result was observed.";
+    const out = [];
+    for (const [id, tool] of [...this.tools]) {
+      if (tool.thread !== thread || tool.name !== "collabAgentToolCall" || tool.args?.tool === "spawnAgent") continue;
+      this.tools.delete(id);
+      const item = { type: "collabAgentToolCall", id, ...tool.args, status: status === "interrupted" ? "interrupted" : "failed" };
+      out.push(...this.stampItem(thread, item, [{
+        type: "tool_ended",
+        callId: id,
+        name: tool.name,
+        args: tool.args,
+        isError: true,
+        output: note
+      }], "completed"));
+    }
+    return out;
   }
   /** Whether events of this thread are shown: the main thread and known subagents. */
   known(threadId) {
@@ -166677,6 +166724,46 @@ var CodexMapper = class {
     for (const [id, spawn] of [...this.spawnCalls]) if (spawn.receivers.has(threadId)) out.push(...this.finishSpawn(id));
     return out;
   }
+  settlePendingSpawns(thread, turn) {
+    const status = str4(turn?.status);
+    const childStatus = status === "failed" ? "errored" : status === "interrupted" ? "interrupted" : "shutdown";
+    const message = str4(turn?.error?.message) ?? (status === "failed"
+      ? "Parent turn failed before agent completion was observed."
+      : status === "interrupted"
+        ? "Parent turn was interrupted before agent completion was observed."
+        : "Parent turn ended before agent completion was observed.");
+    const out = [];
+    const depth = new Map([[thread, 0]]);
+    let expanded = true;
+    while (expanded) {
+      expanded = false;
+      for (const [childThread, spawnId] of this.childParents) {
+        const parent = this.spawnCalls.get(spawnId);
+        const parentDepth = parent ? depth.get(parent.thread) : void 0;
+        if (parentDepth === void 0 || depth.has(childThread)) continue;
+        depth.set(childThread, parentDepth + 1);
+        expanded = true;
+      }
+    }
+    const pending = thread === this.mainThread
+      ? [...this.spawnCalls].reverse()
+      : [...this.spawnCalls].filter(([, spawn]) => depth.has(spawn.thread)).sort(([, a], [, b]) => depth.get(b.thread) - depth.get(a.thread));
+    for (const [id, spawn] of pending) {
+      if (!spawn.completed) {
+        const itemStatus = str4(spawn.item?.status);
+        if (!this.isTerminalChildState(itemStatus) && itemStatus !== "declined") {
+          spawn.item = { ...spawn.item, status: status === "interrupted" ? "interrupted" : "failed" };
+        }
+        spawn.completed = true;
+      }
+      for (const threadId of spawn.receivers) {
+        if (this.isTerminalChildState(this.childStates.get(threadId)?.status)) continue;
+        out.push(...this.childCompleted(threadId, childStatus, message));
+      }
+      out.push(...this.finishSpawn(id));
+    }
+    return out;
+  }
   closeChild(threadId, status = "shutdown") {
     const out = [];
     this.closeSegment(threadId, out, "aborted");
@@ -166708,7 +166795,7 @@ var CodexMapper = class {
     }
     return evs;
   }
-  stampItem(thread, item, evs) {
+  stampItem(thread, item, evs, phase) {
     if (item?.type === "collabAgentToolCall" && item.tool !== "spawnAgent" && !this.parentOf(thread)) {
       const receiverIds = Array.isArray(item.receiverThreadIds) ? item.receiverThreadIds.filter((id) => typeof id === "string") : [];
       const parents = new Set(receiverIds.map((id) => this.parentOf(id)).filter(Boolean));
@@ -166724,12 +166811,21 @@ var CodexMapper = class {
       } else if (actionEvents.length) {
         for (let i = evs.length - 1; i >= 0; i--) if (actionEvents.includes(evs[i])) evs.splice(i, 1);
         const description = this.collabDescription(item);
-        if (actionEvents.some((event) => event.type === "tool_started")) evs.push({ type: "status", key: `codex-collab:${item.id}`, text: description });
+        if (actionEvents.some((event) => event.type === "tool_started")) evs.push(this.setCollabStatus(thread, item.id, description));
         if (actionEvents.some((event) => event.type === "tool_ended")) {
-          evs.push({ type: "status", key: `codex-collab:${item.id}`, text: null });
+          evs.push(...this.clearCollabStatus(item.id));
           if (actionEvents.some((event) => event.type === "tool_ended" && event.isError)) evs.push({ type: "notice", level: "warning", source: "host", text: `${description} failed.` });
         }
         for (const parent of parents) evs.push({ type: "tool_progress", callId: parent, name: "collabAgentToolCall", output: description });
+      }
+    }
+    if (item?.type === "collabAgentToolCall") {
+      if (phase === "completed" && typeof item.id === "string") evs.push(...this.clearCollabStatus(item.id));
+      const states = item.agentsStates && typeof item.agentsStates === "object" ? item.agentsStates : {};
+      for (const [threadId, state] of Object.entries(states)) {
+        if (!this.isChild(threadId)) continue;
+        if (this.isTerminalChildState(state?.status)) evs.push(...this.childCompleted(threadId, state.status, str4(state.message)));
+        else if (state?.status) this.childStates.delete(threadId);
       }
     }
     return this.stamp(thread, evs);
@@ -166872,7 +166968,7 @@ var CodexMapper = class {
       const kind = type === "reasoning" ? "thinking" : "text";
       if (phase === "started") {
         this.blockIndex(thread, id, kind, out);
-        return this.stampItem(thread, item, out);
+        return this.stampItem(thread, item, out, phase);
       }
       const s = this.segment(thread, out);
       const i = this.blockIndex(thread, id, kind, out);
@@ -166888,7 +166984,7 @@ var CodexMapper = class {
         out.push({ type: "assistant_block_end", index: i, kind, text });
         s.content[i] = kind === "thinking" ? { type: "thinking", text } : { type: "text", text };
       }
-      return this.stampItem(thread, item, out);
+      return this.stampItem(thread, item, out, phase);
     }
     switch (type) {
       case "userMessage": {
@@ -166905,7 +167001,7 @@ var CodexMapper = class {
           ...this.opts.history ? { source: this.isChild(thread) ? "extension" : "composer" } : {},
           ...clientId ? { clientId } : {}
         });
-        return this.stampItem(thread, item, out);
+        return this.stampItem(thread, item, out, phase);
       }
       case "contextCompaction":
         this.closeSegment(thread, out);
@@ -166913,7 +167009,7 @@ var CodexMapper = class {
           if (phase === "completed") out.push({ type: "notice", level: "info", source: "compaction", text: "Compacted the conversation." });
         } else if (phase === "started") out.push({ type: "compaction", phase: "start", reason: "auto" });
         else out.push({ type: "compaction", phase: "end", outcome: "done" });
-        return this.stampItem(thread, item, out);
+        return this.stampItem(thread, item, out, phase);
       case "enteredReviewMode":
       case "exitedReviewMode":
         if (phase === "completed") {
@@ -166923,7 +167019,7 @@ var CodexMapper = class {
             out.push({ type: "assistant_start" }, { type: "assistant_block_end", index: 0, kind: "text", text: item.review }, { type: "assistant_end", content: [{ type: "text", text: item.review }] });
           }
         }
-        return this.stampItem(thread, item, out);
+        return this.stampItem(thread, item, out, phase);
       case "hookPrompt":
         return out;
       case "subAgentActivity":
@@ -166931,7 +167027,7 @@ var CodexMapper = class {
           const status = item.kind === "interrupted" ? "interrupted" : "completed";
           out.push(...this.childCompleted(str4(item.agentThreadId) ?? "", status));
         }
-        return this.stampItem(thread, item, out);
+        return this.stampItem(thread, item, out, phase);
     }
     if (NON_TOOLS.has(type)) return out;
     this.closeSegment(thread, out, "toolUse");
@@ -166940,12 +167036,12 @@ var CodexMapper = class {
     if (phase === "started") {
       if (!open) this.tools.set(id, { thread, name: type, args: args2, output: "", startedAt: Date.now() });
       out.push({ type: "tool_started", callId: id, name: type, args: args2 });
-      return this.stampItem(thread, item, out);
+      return this.stampItem(thread, item, out, phase);
     }
     if (str4(item.status) === "inProgress") {
       if (!open) this.tools.set(id, { thread, name: type, args: args2, output: str4(item.aggregatedOutput) ?? "", startedAt: Date.now() });
       out.push({ type: "tool_started", callId: id, name: type, args: args2 });
-      return this.stampItem(thread, item, out);
+      return this.stampItem(thread, item, out, phase);
     }
     if (type === "collabAgentToolCall" && item.tool === "spawnAgent") {
       const spawn = this.spawnCalls.get(id);
@@ -166957,10 +167053,10 @@ var CodexMapper = class {
             this.tools.set(id, { thread, name: type, args: args2, output: "", startedAt: Date.now() });
             out.push({ type: "tool_started", callId: id, name: type, args: args2 });
           }
-          return this.stampItem(thread, item, out);
+          return this.stampItem(thread, item, out, phase);
         }
         out.push(...this.finishSpawn(id));
-        return this.stampItem(thread, item, out);
+        return this.stampItem(thread, item, out, phase);
       }
     }
     this.tools.delete(id);
@@ -166979,7 +167075,7 @@ var CodexMapper = class {
       result: item,
       ...durationMs !== void 0 ? { durationMs } : {}
     });
-    return this.stampItem(thread, item, out);
+    return this.stampItem(thread, item, out, phase);
   }
   /** A turn of `thread` ended: close its segment and any tool it left open. */
   turnCompleted(thread, turn) {
@@ -166991,7 +167087,10 @@ var CodexMapper = class {
     if (this.isChild(thread) && completedKey && this.childTurnsCompleted.has(completedKey)) return out;
     if (this.isChild(thread) && completedKey) this.childTurnsCompleted.add(completedKey);
     const stop = status === "interrupted" ? "aborted" : status === "failed" ? "error" : "stop";
+    out.push(...this.clearCollabStatuses(thread === this.mainThread ? void 0 : thread));
     this.closeSegment(thread, out, stop, stop === "error" ? error ?? "The turn failed" : void 0);
+    out.push(...this.closeCollabActions(thread, turn));
+    out.push(...this.settlePendingSpawns(thread, turn));
     for (const [id, t] of [...this.tools]) {
       if (t.thread !== thread) continue;
       const spawn = this.spawnCalls.get(id);
@@ -167610,13 +167709,12 @@ var CodexAdapter = class {
       const receiverIds = Array.isArray(item.receiverThreadIds) ? item.receiverThreadIds.filter((id) => typeof id === "string") : [];
       const states = item.agentsStates && typeof item.agentsStates === "object" ? item.agentsStates : {};
       for (const [threadId, state] of Object.entries(states)) {
-        if (this.mapper.isTerminalChildState(state?.status)) this.stopChildPull(threadId);
-        else if (state?.status) this.mapper.childStates.delete(threadId);
+        if (this.mapper.isChild(threadId) && this.mapper.isTerminalChildState(state?.status)) this.stopChildPull(threadId);
       }
       if (item.tool === "closeAgent" && method === "item/completed" && item.status === "completed") {
         for (const threadId of receiverIds) {
           this.stopChildPull(threadId);
-          this.emitAll(this.mapper.closeChild(threadId));
+          if (!this.mapper.isTerminalChildState(this.mapper.childStates.get(threadId)?.status)) this.emitAll(this.mapper.closeChild(threadId));
         }
         return;
       }
@@ -167734,9 +167832,10 @@ var CodexAdapter = class {
   applyThread(r2, resumed) {
     const t = r2?.thread ?? {};
     const old = this.thread;
-    this.thread = str6(t.id) ?? null;
+    const next = str6(t.id) ?? null;
+    this.mapper.reset(next, (events) => this.emitAll(events));
+    this.thread = next;
     if (old && old !== this.thread) this.turnOverrides = {};
-    this.mapper.reset(this.thread);
     this.fresh = !resumed;
     this.threadFile = str6(t.path) ?? null;
     this.emit({ type: "session", id: this.thread, file: resumed ? this.threadFile ?? this.thread : null, name: str6(t.name) || null });
@@ -167837,12 +167936,13 @@ var CodexAdapter = class {
     await p.stop();
   }
   kill() {
-    this.stopChildPolling();
+    this.resetRun();
     this.childPullDisabled = true;
     this.proc?.killNow();
   }
   resetRun() {
     this.stopChildPolling();
+    this.mapper.reset(this.thread, (events) => this.emitAll(events));
     this.runOpen = false;
     this.activeTurn = null;
     this.turnStarting = null;
@@ -168044,6 +168144,11 @@ var CodexAdapter = class {
     const status = str6(turn.status);
     this.stopChildPolling();
     if (this.compacting && (id === this.compacting.turn || !this.activeTurn && !this.runOpen)) {
+      this.emitAll(this.mapper.clearCollabStatuses());
+      if (this.thread) {
+        this.emitAll(this.mapper.closeCollabActions(this.thread, turn));
+        this.emitAll(this.mapper.settlePendingSpawns(this.thread, turn));
+      }
       const c = this.compacting;
       this.compacting = null;
       if (status === "failed") {

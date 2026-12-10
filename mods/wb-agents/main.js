@@ -162,6 +162,7 @@ export default class Agents extends View {
     const { percent, level, tooltip } = contextPresentation(reading);
     const rate = typeof reading?.rate === "number" && Number.isFinite(reading.rate) ? reading.rate : null;
     const rateLabel = rate == null ? null : `${reading.rateEstimated === true ? "~" : ""}${Math.round(rate)}/s`;
+    const showRate = rateLabel != null && (percent == null || reading?.streaming === true);
     if (percent == null && !rateLabel && reading?.streaming !== true) return null;
     const color = level === "high" ? t.blocked : level === "warn" ? t.working : t.dim;
     return h_flex()
@@ -176,8 +177,8 @@ export default class Agents extends View {
       .when(percent != null, (el) => el.child(div().flex_1().min_w(0).h(3).rounded(2).overflow_hidden().bg(t.border)
         .child(div().h_full().rounded(2).w(`${percent}%`).bg(color))))
       .when(percent == null, (el) => el.child(div().flex_1().min_w(0)))
-      .child(div().w(rateLabel ? 42 : 28).h(8).flex_none().text_right().text_size(9).text_color(color)
-        .child(rateLabel ?? (percent == null ? "live" : `${Math.round(percent)}%`)));
+      .child(div().w(showRate ? 42 : 28).h(8).flex_none().text_right().text_size(9).text_color(color)
+        .child(showRate ? rateLabel : percent == null ? "live" : `${Math.round(percent)}%`));
   }
 
   // Stamps agents whose state changed. Done and idle count as one: looking at a

@@ -29,6 +29,8 @@ const CodexMapper = classFrom(source, "var CodexMapper = class {", "CodexMapper"
 const CodexAdapter = classFrom(source, "var CodexAdapter = class {", "CodexAdapter", {
   CODEX_TOOLS: {},
   CODEX_PERMISSION_MODES: [],
+  presetOf: () => null,
+  policyLabel: () => "",
   CodexMapper,
   readImageFile: () => null,
   str6: str,
@@ -128,6 +130,253 @@ test("a multi-agent wait reports semantic status without creating a top-level ag
   assert.deepEqual(JSON.parse(JSON.stringify(events.filter((event) => event.type === "status").at(-1))), {
     type: "status", key: "codex-collab:wait-call-1", text: "Waiting for 2 agents",
   });
+});
+
+test("completed collab actions apply terminal agent states and clear a status after targets narrow", () => {
+  for (const tool of ["wait", "sendInput", "closeAgent"]) {
+    const { adapter, events } = adapterHarness();
+    adapter.proc = { exited: false, request: async () => ({ data: [] }) };
+    for (const [spawnId, childId] of [["spawn-1", "child-1"], ["spawn-2", "child-2"]]) {
+      const spawn = {
+        type: "collabAgentToolCall", id: spawnId, tool: "spawnAgent", status: "inProgress",
+        senderThreadId: "root-thread", receiverThreadIds: [childId], agentsStates: {},
+      };
+      adapter.onNotification("item/started", { threadId: "root-thread", turnId: "root-turn", item: spawn });
+      adapter.onNotification("item/completed", { threadId: "root-thread", turnId: "root-turn", item: { ...spawn, status: "completed" } });
+    }
+    const action = {
+      type: "collabAgentToolCall", id: `${tool}-call`, tool, status: "inProgress",
+      senderThreadId: "root-thread", receiverThreadIds: ["child-1", "child-2"], agentsStates: {},
+    };
+    adapter.onNotification("item/started", { threadId: "root-thread", turnId: "root-turn", item: action });
+    const startStatus = events.find((event) => event.type === "status" && event.key === `codex-collab:${action.id}` && event.text);
+    assert.ok(startStatus, `${tool} should expose its multi-target operation status`);
+
+    adapter.onNotification("item/completed", {
+      threadId: "root-thread", turnId: "root-turn",
+      item: {
+        ...action,
+        status: "completed",
+        receiverThreadIds: ["child-1"],
+        agentsStates: {
+          "child-1": { status: "completed", message: "first agent finished" },
+          "child-2": { status: "errored", message: "second agent failed" },
+        },
+      },
+    });
+
+    const clearIndex = events.findIndex((event) => event.type === "status" && event.key === `codex-collab:${action.id}` && event.text === null);
+    const actionEndIndex = events.findIndex((event) => event.type === "tool_ended" && event.callId === action.id);
+    const firstSpawnEndIndex = events.findIndex((event) => event.type === "tool_ended" && event.callId === "spawn-1");
+    const secondSpawn = events.find((event) => event.type === "tool_ended" && event.callId === "spawn-2");
+    assert.ok(clearIndex >= 0, `${tool} completion should clear its prior status`);
+    assert.ok(actionEndIndex >= 0, `${tool} action should keep its call id`);
+    assert.ok(firstSpawnEndIndex > clearIndex, "the operation status should clear before its spawn card settles");
+    assert.equal(events[actionEndIndex].parent, "spawn-1");
+    assert.equal(secondSpawn?.isError, true);
+    assert.equal(secondSpawn?.result?.agentsStates?.["child-2"]?.status, "errored");
+    assert.equal(secondSpawn?.result?.agentsStates?.["child-2"]?.message, "second agent failed");
+    assert.equal(adapter.mapper.spawnCalls.size, 0);
+  }
+});
+
+test("mapper item applies aggregate states without an adapter notification", () => {
+  const mapper = new CodexMapper();
+  mapper.reset("root-thread");
+  for (const [spawnId, childId] of [["spawn-1", "child-1"], ["spawn-2", "child-2"]]) {
+    const spawn = {
+      type: "collabAgentToolCall", id: spawnId, tool: "spawnAgent", status: "inProgress",
+      senderThreadId: "root-thread", receiverThreadIds: [childId], agentsStates: {},
+    };
+    mapper.item("root-thread", "started", spawn);
+    mapper.item("root-thread", "completed", { ...spawn, status: "completed" });
+  }
+  const action = {
+    type: "collabAgentToolCall", id: "direct-wait", tool: "wait", status: "inProgress",
+    senderThreadId: "root-thread", receiverThreadIds: ["child-1", "child-2"], agentsStates: {},
+  };
+  const started = mapper.item("root-thread", "started", action);
+  const completed = mapper.item("root-thread", "completed", {
+    ...action,
+    status: "completed",
+    receiverThreadIds: ["child-1"],
+    agentsStates: {
+      "child-1": { status: "completed", message: "first done" },
+      "child-2": { status: "errored", message: "second failed" },
+    },
+  });
+
+  assert.ok(started.some((event) => event.type === "status" && event.key === "codex-collab:direct-wait" && event.text));
+  assert.ok(completed.some((event) => event.type === "status" && event.key === "codex-collab:direct-wait" && event.text === null));
+  const spawnEnd = completed.find((event) => event.type === "tool_ended" && event.callId === "spawn-2");
+  assert.equal(spawnEnd?.isError, true);
+  assert.equal(spawnEnd?.result?.agentsStates?.["child-2"]?.status, "errored");
+  assert.equal(spawnEnd?.result?.agentsStates?.["child-2"]?.message, "second failed");
+});
+
+test("a root turn end settles a spawn even when its completed item was never observed", async () => {
+  const outcomes = [
+    ["failed", "errored"],
+    ["interrupted", "interrupted"],
+    ["completed", "shutdown"],
+  ];
+  for (const [turnStatus, childStatus] of outcomes) {
+    const { adapter, events } = adapterHarness();
+    adapter.proc = { exited: false, request: async () => ({ data: [] }), async stop() {} };
+    for (const [spawnId, childId] of [["spawn-1", "child-1"], ["spawn-2", "child-2"]]) {
+      adapter.onNotification("item/started", {
+        threadId: "root-thread", turnId: "root-turn",
+        item: {
+          type: "collabAgentToolCall", id: spawnId, tool: "spawnAgent", status: "inProgress",
+          senderThreadId: "root-thread", receiverThreadIds: [childId], agentsStates: {},
+        },
+      });
+    }
+    const wait = {
+      type: "collabAgentToolCall", id: "wait-before-root-end", tool: "wait", status: "inProgress",
+      senderThreadId: "root-thread", receiverThreadIds: ["child-1", "child-2"], agentsStates: {},
+    };
+    adapter.onNotification("item/started", { threadId: "root-thread", turnId: "root-turn", item: wait });
+    const singleAction = {
+      type: "collabAgentToolCall", id: "single-before-root-end", tool: "sendInput", status: "inProgress",
+      senderThreadId: "root-thread", receiverThreadIds: ["child-1"], prompt: "Continue", agentsStates: {},
+    };
+    adapter.onNotification("item/started", { threadId: "root-thread", turnId: "root-turn", item: singleAction });
+    const timer = intervals.at(-1);
+
+    adapter.onNotification("turn/completed", {
+      threadId: "root-thread",
+      turn: { id: "root-turn", status: turnStatus, ...(turnStatus === "failed" ? { error: { message: "root turn failed" } } : {}) },
+    });
+
+    assert.equal(timer.active, false);
+    assert.equal(adapter.childPulls.size, 0);
+    assert.ok(events.some((event) => event.type === "status" && event.key === "codex-collab:wait-before-root-end" && event.text === null));
+    assert.equal(events.some((event) => event.type === "tool_ended" && event.callId === wait.id), false, "an unfinished multi-target wait stays a semantic status, not a top-level card");
+    const singleEnded = events.find((event) => event.type === "tool_ended" && event.callId === singleAction.id);
+    assert.equal(singleEnded?.parent, "spawn-1", "single-target work stays under its spawn card");
+    for (const [spawnId, childId] of [["spawn-1", "child-1"], ["spawn-2", "child-2"]]) {
+      const ended = events.find((event) => event.type === "tool_ended" && event.callId === spawnId);
+      assert.ok(ended, `${spawnId} should settle when the root turn ends`);
+      if (spawnId === "spawn-1") assert.ok(events.indexOf(singleEnded) < events.indexOf(ended), "nested work ends before its spawn card");
+      assert.equal(ended.isError, true, "an unobserved child must not be reported as successful");
+      assert.equal(ended.result?.agentsStates?.[childId]?.status, childStatus);
+      if (turnStatus === "failed") assert.equal(ended.result?.agentsStates?.[childId]?.message, "root turn failed");
+    }
+    assert.equal(adapter.mapper.spawnCalls.size, 0);
+    await adapter.dispose();
+  }
+});
+
+test("a compaction turn end also settles child work after stopping polling", async () => {
+  const { adapter, events } = adapterHarness();
+  adapter.proc = { exited: false, request: async () => ({ data: [] }), async stop() {} };
+  adapter.onNotification("item/started", {
+    threadId: "root-thread", turnId: "root-turn",
+    item: {
+      type: "collabAgentToolCall", id: "spawn-1", tool: "spawnAgent", status: "inProgress",
+      senderThreadId: "root-thread", receiverThreadIds: ["child-1"], agentsStates: {},
+    },
+  });
+  const wait = {
+    type: "collabAgentToolCall", id: "wait-before-compact", tool: "wait", status: "inProgress",
+    senderThreadId: "root-thread", receiverThreadIds: ["child-1", "unknown-child"], agentsStates: {},
+  };
+  adapter.mapper.childParents.set("unknown-child", "other-spawn");
+  adapter.onNotification("item/started", { threadId: "root-thread", turnId: "root-turn", item: wait });
+  let resolved = false;
+  adapter.compacting = { turn: "root-turn", resolve() { resolved = true; }, reject() {}, ended: true };
+
+  adapter.onNotification("turn/completed", { threadId: "root-thread", turn: { id: "root-turn", status: "completed" } });
+
+  assert.equal(resolved, true);
+  assert.ok(events.some((event) => event.type === "tool_ended" && event.callId === "spawn-1" && event.isError));
+  assert.ok(events.some((event) => event.type === "status" && event.key === "codex-collab:wait-before-compact" && event.text === null));
+  assert.equal(adapter.mapper.spawnCalls.size, 0);
+  await adapter.dispose();
+});
+
+test("a main turn settles nested spawn cards from the deepest child upward", () => {
+  const mapper = new CodexMapper();
+  mapper.reset("root-thread");
+  const rootSpawn = {
+    type: "collabAgentToolCall", id: "root-spawn", tool: "spawnAgent", status: "inProgress",
+    senderThreadId: "root-thread", receiverThreadIds: ["child-1"], agentsStates: {},
+  };
+  mapper.item("root-thread", "started", rootSpawn);
+  mapper.item("root-thread", "completed", { ...rootSpawn, status: "completed" });
+  mapper.item("child-1", "started", {
+    type: "collabAgentToolCall", id: "nested-spawn", tool: "spawnAgent", status: "inProgress",
+    senderThreadId: "child-1", receiverThreadIds: ["grandchild-1"], agentsStates: {},
+  });
+
+  const events = mapper.turnCompleted("root-thread", { id: "root-turn", status: "completed" });
+  const nestedEnd = events.find((event) => event.type === "tool_ended" && event.callId === "nested-spawn");
+  const rootEnd = events.find((event) => event.type === "tool_ended" && event.callId === "root-spawn");
+
+  assert.equal(nestedEnd?.isError, true);
+  assert.equal(nestedEnd?.result?.agentsStates?.["grandchild-1"]?.status, "shutdown");
+  assert.equal(rootEnd?.isError, true);
+  assert.equal(rootEnd?.result?.agentsStates?.["child-1"]?.status, "shutdown");
+  assert.ok(events.indexOf(nestedEnd) < events.indexOf(rootEnd));
+  assert.equal(mapper.spawnCalls.size, 0);
+});
+
+test("main turn cleanup includes nested spawns after their parent card already settled", () => {
+  const mapper = new CodexMapper();
+  mapper.reset("root-thread");
+  const rootSpawn = {
+    type: "collabAgentToolCall", id: "settled-root-spawn", tool: "spawnAgent", status: "inProgress",
+    senderThreadId: "root-thread", receiverThreadIds: ["child-1"], agentsStates: {},
+  };
+  mapper.item("root-thread", "started", rootSpawn);
+  mapper.item("root-thread", "completed", {
+    ...rootSpawn,
+    status: "completed",
+    agentsStates: { "child-1": { status: "completed", message: "child returned" } },
+  });
+  assert.equal(mapper.spawnCalls.has(rootSpawn.id), false);
+  mapper.item("child-1", "started", {
+    type: "collabAgentToolCall", id: "orphaned-nested-spawn", tool: "spawnAgent", status: "inProgress",
+    senderThreadId: "child-1", receiverThreadIds: ["grandchild-1"], agentsStates: {},
+  });
+
+  const events = mapper.turnCompleted("root-thread", { id: "root-turn", status: "completed" });
+  const nestedEnd = events.find((event) => event.type === "tool_ended" && event.callId === "orphaned-nested-spawn");
+
+  assert.equal(nestedEnd?.isError, true);
+  assert.equal(nestedEnd?.result?.agentsStates?.["grandchild-1"]?.status, "shutdown");
+  assert.equal(mapper.spawnCalls.size, 0);
+});
+
+test("one completed wait leaves parallel status alone, while reset and thread replacement clear active keys", () => {
+  const { adapter, events } = adapterHarness();
+  adapter.proc = { exited: false, request: async () => ({ data: [] }) };
+  const children = ["child-1", "child-2", "child-3", "child-4"];
+  children.forEach((childId, index) => adapter.mapper.childParents.set(childId, `spawn-${index + 1}`));
+  const waitA = {
+    type: "collabAgentToolCall", id: "wait-a", tool: "wait", status: "inProgress",
+    senderThreadId: "root-thread", receiverThreadIds: ["child-1", "child-2"], agentsStates: {},
+  };
+  const waitB = { ...waitA, id: "wait-b", receiverThreadIds: ["child-3", "child-4"] };
+  adapter.onNotification("item/started", { threadId: "root-thread", turnId: "turn-1", item: waitA });
+  adapter.onNotification("item/started", { threadId: "root-thread", turnId: "turn-1", item: waitB });
+  adapter.onNotification("item/completed", {
+    threadId: "root-thread", turnId: "turn-1",
+    item: { ...waitA, status: "completed", receiverThreadIds: ["child-1"] },
+  });
+
+  assert.ok(events.some((event) => event.type === "status" && event.key === "codex-collab:wait-a" && event.text === null));
+  assert.equal(events.some((event) => event.type === "status" && event.key === "codex-collab:wait-b" && event.text === null), false);
+  assert.ok(events.some((event) => event.type === "status" && event.key === "codex-collab:wait-b" && event.text === "Waiting for 2 agents"));
+
+  adapter.resetRun();
+  assert.ok(events.some((event) => event.type === "status" && event.key === "codex-collab:wait-b" && event.text === null));
+
+  const waitAfterReset = { ...waitB, id: "wait-after-reset" };
+  adapter.onNotification("item/started", { threadId: "root-thread", turnId: "turn-2", item: waitAfterReset });
+  adapter.applyThread({ thread: { id: "next-root-thread" }, modelProvider: "openai" }, false);
+  assert.ok(events.some((event) => event.type === "status" && event.key === "codex-collab:wait-after-reset" && event.text === null));
 });
 
 test("a completed spawn call stays running until its child turn completes", () => {
@@ -508,7 +757,8 @@ test("dispose stops an in-flight child poll and ignores its late response", asyn
   await disposing;
   await new Promise((resolve) => setTimeout(resolve, 0));
 
-  assert.equal(events.length, eventCountBeforeDispose);
+  assert.ok(events.slice(eventCountBeforeDispose).some((event) => event.type === "tool_ended" && event.callId === "spawn-call-1" && event.isError));
+  assert.equal(events.some((event) => event.type === "assistant_delta" && event.delta === "stale"), false);
 });
 
 test("a child response from a previous root session cannot update the new session", async () => {

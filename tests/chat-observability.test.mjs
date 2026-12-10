@@ -347,6 +347,18 @@ test("agent context rows show a rate without changing meter height and include t
   assert.match(meter.tooltipText, /Output 310 tokens/);
   assert.match(meter.tooltipText, /Streaming/);
   assert.match(meter.tooltipText, /\/compact/);
+  assert.equal(meter.nodes.at(-1).color, theme.blocked, "streaming telemetry keeps the context warning color");
+
+  const idleMeter = agents.contextMeter(theme, { ...reading, streaming: false }, "context-agent-idle", 25);
+  assert.equal(idleMeter.height, 8);
+  assert.match(textIn(idleMeter), /85%/, "idle rows return to the context percentage label");
+  assert.doesNotMatch(textIn(idleMeter), /~42\/s/, "idle rows do not keep the streaming rate label");
+  assert.match(idleMeter.tooltipText, /~42 tok\/s/, "the tooltip retains the last rate");
+  assert.match(idleMeter.tooltipText, /TTFT 920 ms/);
+  assert.match(idleMeter.tooltipText, /Cache 68%/);
+  assert.match(idleMeter.tooltipText, /Output 310 tokens/);
+  assert.match(idleMeter.tooltipText, /\/compact/);
+  assert.equal(idleMeter.nodes.at(-1).color, theme.blocked, "idle context warning color is unchanged");
 
   const rateOnly = agents.contextMeter(theme, { rate: 0, rateEstimated: false, streaming: false }, "context-rate-only", 25);
   assert.ok(rateOnly, "a live speed can render before a context percentage is available");
