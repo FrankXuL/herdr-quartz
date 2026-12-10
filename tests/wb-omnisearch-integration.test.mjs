@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
-const cliPath = fileURLToPath(new URL("../mods/wb-omnisearch/omnisearch-cli.mjs", import.meta.url));
+const cliPath = fileURLToPath(new URL("../mods/wb-search/omnisearch-cli.mjs", import.meta.url));
 const jsonl = (...rows) => `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`;
 
 function runCli(args, { home, appHome, env = {} }) {
@@ -151,10 +151,23 @@ test("live exact lookup resolves the requested provider and session ref", async 
 test("Quartz layout binds Omni Search without changing other shortcuts", async () => {
   const keys = JSON.parse(await readFile(new URL("../keys.json", import.meta.url), "utf8"));
 
-  assert.equal(keys["layout:quartz"]["ctrl-shift-f"], "mod.open:wb-omnisearch");
+  assert.equal(keys["layout:quartz"]["ctrl-shift-f"], "wb-titlebar.search-live");
   assert.equal(keys["layout:quartz"]["cmd-shift-f"], "wb-titlebar.search-content");
   assert.deepEqual(Object.fromEntries(Object.entries(keys).filter(([key]) => key.startsWith("mod:"))), {
     "mod:ide-editor": { "cmd-f": "ide-editor.find" },
     "mod:chat": { "cmd-f": "chat.find" },
   });
+});
+
+test("Quartz installs search through the wb-search package with its CLI payload", async () => {
+  const installer = await readFile(new URL("../scripts/install-quartz.sh", import.meta.url), "utf8");
+  const newModules = /^NEW="([^"]+)"/m.exec(installer)?.[1]?.split(/\s+/) ?? [];
+
+  assert.ok(newModules.includes("wb-search"));
+  assert.ok(!newModules.includes("wb-omnisearch"));
+
+  for (const file of ["mod.json", "main.js", "common.js", "score.js", "sessions.js", "indexer.mjs", "live.mjs", "omnisearch-cli.mjs"]) {
+    const contents = await readFile(new URL(`../mods/wb-search/${file}`, import.meta.url), "utf8");
+    assert.ok(contents.length > 0, `wb-search package includes ${file}`);
+  }
 });

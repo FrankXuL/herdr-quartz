@@ -5,7 +5,7 @@
     "kind": "popup",
     "at": "top",
     "offset": 40,
-    "width": 720,
-    "height": 560
+    "width": 960,
+    "height": 640
   }
 }

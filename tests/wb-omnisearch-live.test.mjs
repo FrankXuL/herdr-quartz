@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 
 const testDirectory = path.dirname(fileURLToPath(import.meta.url));
-const { findLiveExact, searchLive } = await import(pathToFileURL(path.resolve(testDirectory, "../mods/wb-omnisearch/live.mjs")).href);
+const { findLiveExact, searchLive } = await import(pathToFileURL(path.resolve(testDirectory, "../mods/wb-search/live.mjs")).href);
 const sessionId = "11111111-1111-4111-8111-111111111111";
 const sessionRef = `/sessions/rollout-${sessionId}.jsonl`;
 

@@ -125,6 +125,42 @@ test("a legacy install preserves custom cmd-f bindings and supplements missing d
   }
 });
 
+test("installing the new search key migrates the old Omni Search default", async () => {
+  const initialKeys = {
+    "layout:quartz": {
+      "ctrl-shift-f": "mod.open:wb-omnisearch",
+      "cmd-shift-f": "wb-titlebar.search-content",
+      "cmd-p": "user.quartz.files",
+    },
+  };
+  const fixture = await scratchConfig(initialKeys);
+  try {
+    const keys = await installKeys(fixture);
+
+    assert.equal(keys["layout:quartz"]["ctrl-shift-f"], "wb-titlebar.search-live");
+    assert.equal(keys["layout:quartz"]["cmd-shift-f"], "wb-titlebar.search-content");
+    assert.equal(keys["layout:quartz"]["cmd-p"], "user.quartz.files");
+  } finally {
+    await dispose(fixture);
+  }
+});
+
+test("installing the new search key preserves a user override on the old chord", async () => {
+  const initialKeys = {
+    "layout:quartz": {
+      "ctrl-shift-f": "user.search.command",
+    },
+  };
+  const fixture = await scratchConfig(initialKeys);
+  try {
+    const keys = await installKeys(fixture);
+
+    assert.equal(keys["layout:quartz"]["ctrl-shift-f"], "user.search.command");
+  } finally {
+    await dispose(fixture);
+  }
+});
+
 test("the repository baseline owns mod find bindings and all of its mod chords are synchronized", async () => {
   const baseline = await readJson(join(projectRoot, "keys.json"));
   assert.deepEqual(baseline["mod:ide-editor"], { "cmd-f": "ide-editor.find" });

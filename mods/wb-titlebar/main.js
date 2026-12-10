@@ -6,17 +6,30 @@ import { theme, window, layout, settings, run, openOverlay, shared, setShared, e
 import { project, activeSpace, findNode, SCM, ACTIVE } from "./common.js";
 
 const SEARCH = "wb.search.request";
+const SEARCH_OVERLAY = "wb.search.overlay";
 const BUTTON_H = 14, BUTTON_SPAN = 64;
+let openingSearch = false;
 
 // mod.open toggles, so opening the search first asks whether it is already up: if it is,
 // the request alone switches the open popup's mode instead of closing it.
+// Coalesce concurrent checks so rapid search commands can only issue one toggle.
 function openSearch(mode, line, cx) {
   setShared(SEARCH, { mode, line, at: `${Date.now()}-${Math.random()}` });
+  if (openingSearch) return;
+  openingSearch = true;
   cx.spawn(async () => {
-    const r = await exec("herdr-app", ["status"]).catch(() => null);
-    let open = false;
-    try { open = Boolean(JSON.parse(r?.stdout ?? "{}").overlays?.includes("wb-search")); } catch {}
-    if (!open) run("mod.open", { name: "wb-search" });
+    try {
+      const r = await exec("herdr-app", ["status"]).catch(() => null);
+      if (r?.code !== 0) return;
+      let status;
+      try { status = JSON.parse(r.stdout ?? "{}"); } catch { return; }
+      if (!Array.isArray(status?.overlays)) return;
+      const overlayId = shared(SEARCH_OVERLAY) ?? "wb-search";
+      const open = status.overlays.includes(overlayId);
+      if (!open) run("mod.open", { name: "wb-search" });
+    } finally {
+      openingSearch = false;
+    }
   });
 }
 
@@ -32,6 +45,8 @@ export default class Titlebar extends View {
         if (c === "search-files") openSearch("files", false, cx);
         else if (c === "search-content") openSearch("content", false, cx);
         else if (c === "search-line") openSearch("files", true, cx);
+        else if (c === "search-live") openSearch("live", false, cx);
+        else if (c === "search-archive") openSearch("archive", false, cx);
         cx.notify();
       }
     });

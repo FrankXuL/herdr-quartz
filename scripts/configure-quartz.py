@@ -10,6 +10,7 @@ import tempfile
 
 KNOWN_RECORDED_INTEGRATIONS = {"chat", "nvim"}
 OPTIONAL_INTEGRATIONS = {"nvim"}
+LEGACY_QUARTZ_KEYS = {"ctrl-shift-f": "mod.open:wb-omnisearch"}
 SELECTIONS = {
     "none": set(),
     "chat": set(),
@@ -79,6 +80,8 @@ def prepare(repo, app, selection, stage):
     custom = {}
     for chord, command in existing_quartz.items():
         if chord in previous_owned and command == previous_owned[chord]:
+            continue
+        if chord in LEGACY_QUARTZ_KEYS and command == LEGACY_QUARTZ_KEYS[chord]:
             continue
         if chord in base_quartz and command == base_quartz[chord]:
             continue
