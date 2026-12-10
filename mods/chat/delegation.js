@@ -158,7 +158,10 @@ function errorText(error) {
   return String(error);
 }
 
-const sameDialog = (a, b) => (a?.id ?? null) === (b?.id ?? null) && (a?.method ?? null) === (b?.method ?? null);
+// Dialogs are compared whole: a host may rewrite the same dialog id's question
+// or choices, and the card must follow. Both shapes are built here with a fixed
+// key order, so their JSON is a stable signature.
+const sameDialog = (a, b) => (a ? JSON.stringify(a) : null) === (b ? JSON.stringify(b) : null);
 
 function abortError(message) {
   const error = new Error(message);
@@ -166,24 +169,17 @@ function abortError(message) {
   return error;
 }
 
-function deferred() {
-  let resolve;
-  const promise = new Promise((res) => { resolve = res; });
-  return { promise, resolve };
-}
-
 // One Delegated Session per provider target, kept warm while the parent Chat
 // lives. A session owns the adapter host and the ordered Delegation Runs
 // dispatched into it; runs stay in the parent timeline after the session closes
 // so completed snapshots survive an explicit Close.
 export class DelegationController {
-  constructor({ installedProviders, startHost, now = Date.now, onChange = () => {}, openTab = null, shutdownTimeout = 5000 }) {
+  constructor({ installedProviders, startHost, now = Date.now, onChange = () => {}, openTab = null }) {
     this.installedProviders = installedProviders;
     this.startHost = startHost;
     this.now = now;
     this.onChange = onChange;
     this.openTab = openTab;
-    this.shutdownTimeout = shutdownTimeout;
     this.runs = [];
     this.runById = new Map();
     this.sessions = new Map();
@@ -403,11 +399,18 @@ export class DelegationController {
     });
     if (reusable) return;
     session.status = "closed";
+    this.#release(session);
     for (const id of session.runIds) {
       const run = this.runById.get(id);
       if (run) run.sessionClosed = true;
     }
     this.onChange(this.runs);
+  }
+
+  // A closed session owes nothing to the cross-view promotion registry: the
+  // parent Chat can no longer be told to detach it.
+  #release(session) {
+    if (controllers.get(session.id) === this) controllers.delete(session.id);
   }
 
   #latestRun(session) {
@@ -428,29 +431,44 @@ export class DelegationController {
   #setStatus(run, status) {
     if (TERMINAL.has(run.status) || run.status === status) return;
     run.status = status;
-    if (TERMINAL.has(status)) {
-      run.dialog = null;
-      run.waiting = null;
-      // Nothing of that session runs any more: no card may still answer a dialog.
-      const session = this.sessions.get(run.sessionId);
-      if (session && !this.#latestRun(session)) {
-        session.dialog = null;
-        session.waiting = null;
-      }
-    }
+    if (TERMINAL.has(status)) this.#clearDialogs(run);
     this.onChange(this.runs);
   }
 
-  // Which Delegated Run card carries the host's dialog, and whether that card
+  // A run that reached a terminal state answers nothing any more: clearing its
+  // dialog keeps a stopped or failed card from sitting on "Needs you" forever.
+  #clearDialogs(run) {
+    run.dialog = null;
+    run.waiting = null;
+    // Nothing of that session runs any more: no card may still answer a dialog.
+    const session = this.sessions.get(run.sessionId);
+    if (session && !this.#latestRun(session)) {
+      session.dialog = null;
+      session.waiting = null;
+    }
+  }
+
+  // The card a host's dialog belongs to: the run it is serving, which is the
+  // newest running one — a queued follow-up (Alt+Enter) is still `starting` and
+  // must not take the approval away from the turn actually executing.
+  #dialogTarget(session) {
+    for (let i = session.runIds.length - 1; i >= 0; i--) {
+      const run = this.runById.get(session.runIds[i]);
+      if (run && run.status === "running") return run;
+    }
+    return this.#latestRun(session);
+  }
+
+  // Which Delegation Run card carries the host's dialog, and whether that card
   // can answer it inline (a permission request) or must point at Peek (any
-  // other question). Only the session's running run is the one waiting.
+  // other question). Only one card of a session is the one waiting.
   #setDialog(session, dialog) {
     const permission = permissionDialog(dialog);
     const waiting = permission ? { id: permission.id, method: "permission", title: permission.title } : waitingDialog(dialog);
     let changed = !sameDialog(session.dialog, permission) || !sameDialog(session.waiting, waiting);
     session.dialog = permission;
     session.waiting = waiting;
-    const target = this.#latestRun(session);
+    const target = this.#dialogTarget(session);
     for (const id of session.runIds) {
       const run = this.runById.get(id);
       if (!run) continue;
@@ -482,6 +500,7 @@ export class DelegationController {
     const status = STATUSES.has(update.status) ? update.status : Object.hasOwn(update, "error") ? "failed" : null;
     if (status && run.status !== status) {
       run.status = status;
+      if (TERMINAL.has(status)) this.#clearDialogs(run);
       changed = true;
     }
     if (changed) this.onChange(this.runs);
@@ -517,10 +536,11 @@ export class DelegationController {
   }
 
   // The card's Close: shut this Delegated Session's host down, drop it from the
-  // `@` list, and keep its Delegation Run snapshots in the timeline.
+  // `@` list, and keep its Delegation Run snapshots in the timeline. A promoted
+  // session lives on in its own tab: the parent Chat never ends it.
   async closeSession(id) {
     const session = this.sessions.get(id);
-    if (!session || session.status !== "open") return false;
+    if (!session || session.status !== "open" || session.promoted) return false;
     await this.#shutdownSession(session);
     this.onChange(this.runs);
     return true;
@@ -531,7 +551,7 @@ export class DelegationController {
   // parent's controller through `markDelegationPromoted`.
   markPromoted(id) {
     const session = this.sessions.get(id);
-    if (!session) return false;
+    if (!session || session.status !== "open") return false;
     if (!session.promoted) {
       session.promoted = true;
       this.onChange(this.runs);
@@ -544,6 +564,7 @@ export class DelegationController {
     session.status = "closed";
     session.dialog = null;
     session.waiting = null;
+    this.#release(session);
     const starting = session.starting;
     if (starting) await starting.catch(() => {});
     const host = session.host;
@@ -571,9 +592,7 @@ export class DelegationController {
   close() {
     if (this.closed) return this.closePromise ?? Promise.resolve();
     this.closed = true;
-    for (const session of this.sessionOrder) {
-      if (controllers.get(session.id) === this) controllers.delete(session.id);
-    }
+    for (const session of this.sessionOrder) this.#release(session);
     const sessions = this.sessionOrder.filter((session) => session.status === "open" && !session.promoted);
     this.closePromise = Promise.all(sessions.map((session) => this.#shutdownSession(session))).then(() => undefined);
     return this.closePromise;

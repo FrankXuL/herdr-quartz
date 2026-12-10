@@ -1864,11 +1864,12 @@ export default class HerdrChat extends View {
     if (!sessionId) return;
     const target = this.delegation?.peek(sessionId);
     if (!target?.terminal) return this.flash("That Delegated Session isn't running yet", cx);
+    const cwd = this.cwd ?? this.store.state.cwd;
     openOverlay({ mod: MOD, kind: "dialog", width: 0.8, height: 0.8, props: {
       chat: target.chat,
       peek: target.terminal,
       ...(target.provider ? { provider: target.provider } : {}),
-      ...(this.cwd ? { cwd: this.cwd } : {}),
+      ...(cwd ? { cwd } : {}),
     } });
     this.lastPeek = target;
     this.debug.mark();
@@ -1896,7 +1897,7 @@ export default class HerdrChat extends View {
   openDelegationTab({ chat, terminal, provider, label }) {
     const me = this.myPane();
     const space = spaces().find((sp) => sp.tabs.some((x) => x.id === me?.tab))?.id ?? null;
-    return openChatTab({ chat, subagent: terminal, provider, cwd: this.cwd, name: label, space });
+    return openChatTab({ chat, subagent: terminal, provider, cwd: this.cwd ?? this.store.state.cwd, name: label, space });
   }
 
   // Quote on a Primary Agent reply: a Quote Chip in the composer, never the
@@ -2515,14 +2516,15 @@ export default class HerdrChat extends View {
     const tabOf = (addr) => parent?.labels?.["herdr.tab"] ?? panes().find((p) => p.terminal === addr)?.tab ?? null;
     const ptab = parent ? tabOf(parent.address) : null;
     const space = parent?.labels?.["herdr.space"] ?? spaces().find((sp) => sp.tabs.some((x) => x.id === ptab))?.id ?? focused()?.space ?? null;
-    const name = k?.name || this.displayName();
+    // A delegated chat host is named by its Delegated Session label (`codex #1`), not by its id.
+    const name = k?.labels?.["herdr-chat.session-label"] || k?.name || this.displayName();
     const provider = this.store.state.provider ?? this.conn.provider ?? this.provider ?? null;
     // A promoted Delegated Session detaches from its parent Chat: mark it before
     // the tab opens so the parent's close cleanup never ends it, and so it
     // leaves the parent's `@` list.
     if (this.sub) markDelegationPromoted(this.chat);
     cx.spawn(async (cx) => {
-      const where = await openChatTab({ chat: this.chat, subagent: this.sub, provider, cwd: this.cwd, name, space });
+      const where = await openChatTab({ chat: this.chat, subagent: this.sub, provider, cwd: this.cwd ?? this.store.state.cwd, name, space });
       this.log(`open as tab: ${where}`);
       this.closePeek();
       this.debug.mark();
@@ -2542,7 +2544,7 @@ export default class HerdrChat extends View {
     const ended = k?.state !== "live";
     return h_flex().id("sub-bar").flex_none().h(34).w_full().px(12).gap(8).items_center().bg(t.surface).border_b_1().border_color(t.border).text_size(12)
       .child(st === "working" && !ended ? spinner(11) : div().w(12).flex_none().text_color(color).child(ended ? "·" : st === "idle" ? "○" : "●"))
-      .child(div().truncate().font_semibold().text_color(t.foreground).child(k?.name || k?.template || this.displayName()))
+      .child(div().truncate().font_semibold().text_color(t.foreground).child(k?.labels?.["herdr-chat.session-label"] || k?.name || k?.template || this.displayName()))
       .child(div().flex_none().text_color(ended ? t.dim : color).child(ended ? "ended" : words[st] ?? st ?? ""))
       .when(Boolean(parent), (e) => e.child(div().truncate().text_color(t.dim).child(`from ${parent.name || parent.address}`)))
       .child(div().flex_1())

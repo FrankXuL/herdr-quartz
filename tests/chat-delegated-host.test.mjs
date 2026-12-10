@@ -915,3 +915,43 @@ test("the Peek dialog attaches to the very host the next Delegation Run is sent 
   runtime.link.respond(request(runtime.link, "shutdown").id);
   await closing;
 });
+
+test("a delegated host that says bye while blocked leaves its card nothing to answer", async () => {
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const cx = fakeCx(runtime.clock);
+  const adapter = runtime.delegationAdapter({ cx, cwd: "/work/tree", parentTerminal: "t-main" });
+  const controller = new DelegationController({
+    installedProviders: adapter.installedProviders,
+    startHost: adapter.startHost,
+    now: () => runtime.clock.value,
+  });
+  const run = await acceptDelegatedRun(controller, runtime, { provider: "codex", text: "Ask me then die" });
+
+  runtime.link.patch(3, {
+    dialog: {
+      id: "dlg-1",
+      method: "permission",
+      title: "Run this command?",
+      choices: [
+        { id: "allow", kind: "allow", label: "Allow once" },
+        { id: "deny", kind: "deny", label: "Deny" },
+      ],
+    },
+    dialogsPending: 1,
+  });
+  await until(() => run.dialog, "the permission dialog to reach the card");
+
+  runtime.link.push([{ t: "bye", reason: "host shutdown" }]);
+  await until(() => run.status === "stopped", "the run to record the host's exit");
+
+  assert.equal(run.dialog, null, "a stopped card must not keep asking for an approval nobody can take");
+  assert.equal(run.waiting, null);
+  assert.equal(controller.sessionState(run.sessionId).dialog, null);
+  assert.equal(controller.sessionState(run.sessionId).waiting, null);
+  await assert.rejects(controller.answer(run.sessionId, { choice: "allow" }), /not waiting for approval/);
+
+  const closing = controller.close();
+  await until(() => request(runtime.link, "shutdown"), "the graceful shutdown request");
+  runtime.link.respond(request(runtime.link, "shutdown").id);
+  await closing;
+});

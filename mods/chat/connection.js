@@ -106,10 +106,18 @@ class DelegatedHost {
   }
 
   // The dialog the host blocks on, without a run id: it belongs to the whole
-  // Delegated Session (the controller hands it to that session's running card).
+  // Delegated Session (the controller hands it to that session's waiting card).
+  // Its signature covers the question and the choices, so a host that rewrites
+  // them under the same id still re-renders the card.
   #emitDialog() {
     const dialog = this.store.state.dialog ?? null;
-    const key = dialog ? `${dialog.id}:${this.store.state.dialogsPending ?? 0}` : null;
+    const key = dialog ? JSON.stringify([
+      dialog.id,
+      this.store.state.dialogsPending ?? 0,
+      dialog.title ?? null,
+      dialog.message ?? null,
+      (dialog.choices ?? []).map((choice) => [choice.id, choice.kind, choice.label, choice.description ?? null]),
+    ]) : null;
     if (key === this.dialogKey) return;
     this.dialogKey = key;
     this.onUpdate?.({ dialog }, null);

@@ -1,7 +1,8 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { spaces, panes, agents, run, openOverlay, theme, window, layout, settings, exec, hc, notify, shared, setShared, setWindowTitle, setBadge, checking, nextCommand, pickFolder } from "herdr";
+import { spaces, panes, agents, terminals, run, openOverlay, theme, window, layout, settings, exec, hc, notify, shared, setShared, setWindowTitle, setBadge, checking, nextCommand, pickFolder } from "herdr";
 import { SHORTCUTS, SAVED, USAGE, ACCOUNT_LABEL } from "./config.js";
+import { blockedCount } from "./blocked.js";
 import { project, activeSpace, relTo, languageName, fileTint, closeTab, sh, setRoot, OPEN, ACTIVE, FILETABS, DIRTY, GOTO, RECENT, TURNS, CURSOR } from "./common.js";
 
 function find(node, id) {
@@ -296,10 +297,10 @@ export default class Tabs extends View {
         setShared(RECENT, { ...(shared(RECENT) ?? {}), [space.id]: [{ path: value.path, on: value.on, rel: value.rel }, ...list].slice(0, 30) });
       }
     }
-    // The OS window title follows the shown file; the Dock badge counts blocked agents.
+    // The OS window title follows the shown file; the Dock badge counts what needs the person.
     const title = value ? `${value.rel ?? value.path.split("/").pop()} — ${project()?.name ?? space.name}` : `${project()?.name ?? space.name} — Herdr`;
     if (title !== this.title) { this.title = title; setWindowTitle(title); }
-    const blocked = agents().filter((a) => a.status === "blocked").length;
+    const blocked = blockedCount(agents(), terminals());
     if (blocked !== this.badge) { this.badge = blocked; setBadge(blocked ? String(blocked) : null); }
   }
 

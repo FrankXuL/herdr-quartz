@@ -139,6 +139,87 @@ test("a multi-question dialog points at Peek instead of rendering an inline appr
   assert.deepEqual(host.answers, []);
 });
 
+test("a run that ends while blocked drops its approval instead of sitting on Needs you", async () => {
+  for (const status of ["completed", "stopped", "failed"]) {
+    let update = null;
+    const { controller } = controllerWith(warmHost(), {
+      startHost: async ({ onUpdate }) => { update = onUpdate; return warmHost(); },
+    });
+    const run = await controller.dispatch({ provider: "codex", text: "Approve me", images: [] });
+    update({ dialog: permission() }, null);
+    update({ dialog: permission({ id: "dlg-2" }) }, null);
+    assert.ok(run.dialog, "the card is blocked before the turn ends");
+
+    update(status === "failed" ? { status, error: "the host died" } : { status }, null);
+
+    assert.equal(run.status, status);
+    assert.equal(run.dialog, null, `a ${status} run answers no permission`);
+    assert.equal(run.waiting, null);
+    assert.equal(controller.sessionState(run.sessionId).dialog, null, `a ${status} run leaves its session nothing to answer`);
+    assert.equal(controller.sessionState(run.sessionId).waiting, null);
+    await assert.rejects(controller.answer(run.sessionId, { choice: "allow" }), /not waiting for approval/);
+  }
+});
+
+test("a queued follow-up never takes the running Delegation Run's approval", async () => {
+  let update = null;
+  const sent = [];
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    now: () => 100,
+    startHost: async ({ onUpdate }) => {
+      update = onUpdate;
+      return {
+        address: "t-child",
+        async send(payload) { sent.push(payload); return payload.mode === "followUp" ? { disposition: "queued" } : {}; },
+        async answer() {}, async stop() {}, close() {},
+      };
+    },
+  });
+
+  const running = await controller.dispatch({ provider: "codex", text: "Do the work", images: [] });
+  const queued = await controller.dispatch({ sessionId: running.sessionId, text: "Then this", images: [], mode: "followUp" });
+  assert.equal(running.status, "running");
+  assert.equal(queued.status, "starting", "a queued follow-up waits for the turn in flight");
+
+  update({ dialog: permission() }, null);
+  assert.deepEqual(running.dialog?.id, "dlg-1", "the executing run is the one the host asks through");
+  assert.equal(queued.dialog, null, "the queued run must not steal the approval");
+  assert.equal(queued.waiting, null);
+  await controller.answer(running.sessionId, { choice: "allow" });
+  assert.deepEqual(sent.map((payload) => payload.mode), ["auto", "followUp"]);
+});
+
+test("a host that rewrites the same dialog's question and choices re-renders the card", async () => {
+  let update = null;
+  const notified = [];
+  const signature = (run) => (run?.dialog ? `${run.dialog.title} / ${run.dialog.message} / ${run.dialog.choices.map((choice) => choice.id).join(",")}` : null);
+  const { controller } = controllerWith(warmHost(), {
+    startHost: async ({ onUpdate }) => { update = onUpdate; return warmHost(); },
+    onChange: (runs) => notified.push(signature(runs[0])),
+  });
+  const run = await controller.dispatch({ provider: "codex", text: "Approve me", images: [] });
+
+  update({ dialog: permission({ message: "rg -n parser src" }) }, null);
+  const first = notified.at(-1);
+  assert.equal(first, "Run this command? / rg -n parser src / allow,always,deny");
+  assert.equal(run.dialog.message, "rg -n parser src");
+
+  update({ dialog: permission({ title: "Run it in another folder?", message: "rg -n parser vendor" }) }, null);
+  assert.equal(run.dialog.message, "rg -n parser vendor", "a same-id rewrite of the question reaches the card");
+  assert.equal(run.dialog.title, "Run it in another folder?");
+  assert.equal(controller.sessionState(run.sessionId).dialog.message, "rg -n parser vendor");
+  assert.equal(notified.at(-1), "Run it in another folder? / rg -n parser vendor / allow,always,deny");
+  assert.notEqual(notified.at(-1), first, "and the timeline re-renders with it");
+
+  const narrowed = permission();
+  narrowed.choices = [narrowed.choices[0]];
+  update({ dialog: narrowed }, null);
+  assert.deepEqual(run.dialog.choices.map((choice) => choice.id), ["allow"],
+    "a same-id rewrite of the choices reaches the card too");
+  assert.equal(notified.at(-1), "Run this command? / rg -n parser src / allow");
+});
+
 // ---- Peek and tuning ---------------------------------------------------------
 
 test("Peek hands out the warm host's terminal, and the next Delegation Run stays on that host", async () => {
@@ -194,6 +275,43 @@ test("the Peek dialog's own ↗ Open as tab marks the parent controller promoted
   assert.equal(host.shuts, 0, "the promoted tab outlives the Chat it was delegated from");
 
   assert.equal(markDelegationPromoted("s-unrelated"), false, "an unknown session has no controller to mark");
+});
+
+test("a promoted Delegated Session is closed by nobody but its own tab", async () => {
+  const host = warmHost({ address: "t-codex-1" });
+  const { controller } = controllerWith(host, { openTab: async () => {} });
+  const run = await controller.dispatch({ provider: "codex", text: "Grow up", images: [] });
+  await controller.promote(run.sessionId);
+
+  assert.equal(await controller.closeSession(run.sessionId), false,
+    "the card's Close must never end a Delegated Session that lives in its own tab");
+  assert.equal(host.shuts, 0, "and never shuts its warm host down");
+  assert.equal(host.closes, 0);
+  assert.equal(controller.sessionState(run.sessionId).status, "open", "the promoted session stays usable from its tab");
+
+  await controller.close();
+  assert.equal(host.shuts, 0, "closing the parent Chat still leaves it alone");
+});
+
+test("a closed Delegated Session can no longer be marked promoted", async () => {
+  const host = warmHost({ address: "t-codex-2" });
+  const { controller } = controllerWith(host);
+
+  const closed = await controller.dispatch({ provider: "codex", text: "One", images: [] });
+  assert.equal(await controller.closeSession(closed.sessionId), true);
+  assert.equal(controller.markPromoted(closed.sessionId), false, "a closed session is nothing left to detach");
+  assert.equal(markDelegationPromoted(closed.sessionId), false, "and the cross-view registry forgot it");
+  assert.equal(controller.sessionState(closed.sessionId).promoted, false);
+
+  // A new Delegated Session whose host never starts is retired the same way.
+  const failed = new DelegationController({
+    installedProviders: async () => ["codex"],
+    startHost: async () => { throw new Error("no such agent"); },
+  });
+  await assert.rejects(failed.dispatch({ provider: "codex", text: "Two", images: [] }), /no such agent/);
+  const ghost = failed.runs[0].sessionId;
+  assert.equal(failed.sessionState(ghost).status, "closed", "a session without a reusable host is retired");
+  assert.equal(markDelegationPromoted(ghost), false, "the registry forgot the ghost too");
 });
 
 test("a Delegated Session without a warm host is refused promotion instead of opening a dead tab", async () => {
@@ -357,6 +475,9 @@ test("a card offers Peek and Open as Tab, and drops Open as Tab once promoted or
   const inTab = allNodes(render(run, context({ promoted: true, terminal: "t-child" })));
   assert.equal(inTab.some((node) => node._id === "delegation-tab-run-d"), false, "an already promoted session offers no second tab");
   assert.equal(inTab.some((node) => node._id === "delegation-promoted-run-d"), true, "the card says the session lives in a tab now");
+  assert.equal(inTab.some((node) => node._id === "delegation-close-run-d"), false,
+    "and offers no Close that would end the tab it now lives in");
+  assert.equal(warm.some((node) => node._id === "delegation-close-run-d"), true, "an unpromoted card still closes its session");
 
   const cold = allNodes(render(run, context({ promoted: false, terminal: null })));
   assert.equal(cold.some((node) => node._id === "delegation-tab-run-d"), false);
