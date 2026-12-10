@@ -144,6 +144,10 @@ export class DelegationSidecar {
     this.latest = { sessions: [], runs: [] };
     this.wanted = false;
     this.running = false;
+    this.loading = false;
+    // Whether this scope ever held a non-empty snapshot. A Chat that never
+    // delegated anything must not leave an empty manifest in the data folder.
+    this.hasContent = false;
     this.chain = Promise.resolve();
     this.closed = false;
   }
@@ -154,21 +158,42 @@ export class DelegationSidecar {
 
   // Bind the current scope and read its manifest. Returns an empty state when
   // nothing was saved yet or the file cannot be trusted.
+  //
+  // The read happens before the new scope is bound, and `loading` gates #kick,
+  // so a save issued (or a write still in flight) while the file is being read
+  // can never overwrite the manifest this call is about to restore. Any save
+  // buffered during that window belongs to the leaving scope and is dropped.
   async load(sessionFile) {
-    this.scope = optionalText(sessionFile) ? { sessionFile } : null;
-    this.latest = { sessions: [], runs: [] };
-    if (!this.scope) return { sessions: [], runs: [] };
-    let text = null;
-    try { text = await this.io.read(this.path()); } catch { text = null; }
-    if (typeof text !== "string" || !text.trim()) return { sessions: [], runs: [] };
-    let raw;
-    try { raw = JSON.parse(text); } catch { return { sessions: [], runs: [] }; }
-    return normalizeSidecar(raw, { chatId: this.chatId, sessionFile: this.scope.sessionFile });
+    const next = optionalText(sessionFile) ? { sessionFile } : null;
+    this.loading = true;
+    this.wanted = false;
+    let state = { sessions: [], runs: [] };
+    try {
+      if (this.running) await this.chain.catch(() => {});
+      if (next) {
+        const file = `${this.dir}/${sidecarFileName(this.chatId, next.sessionFile)}`;
+        let text = null;
+        try { text = await this.io.read(file); } catch { text = null; }
+        if (typeof text === "string" && text.trim()) {
+          let raw = null;
+          try { raw = JSON.parse(text); } catch { raw = null; }
+          if (raw) state = normalizeSidecar(raw, { chatId: this.chatId, sessionFile: next.sessionFile });
+        }
+      }
+    } finally {
+      this.scope = next;
+      this.latest = { sessions: [], runs: [] };
+      this.hasContent = state.sessions.length > 0 || state.runs.length > 0;
+      this.wanted = false;
+      this.loading = false;
+    }
+    return state;
   }
 
   detach() {
     this.scope = null;
     this.latest = { sessions: [], runs: [] };
+    this.hasContent = false;
   }
 
   save(snapshot) {
@@ -181,13 +206,17 @@ export class DelegationSidecar {
   }
 
   #kick() {
-    if (this.running || this.closed) return;
+    if (this.running || this.loading || this.closed) return;
     this.running = true;
     this.chain = (async () => {
       try {
-        while (this.wanted && !this.closed) {
+        while (this.wanted && !this.closed && !this.loading) {
           this.wanted = false;
           if (!this.scope) continue; // no primary session file yet: buffered
+          const empty = this.latest.sessions.length === 0 && this.latest.runs.length === 0;
+          // Nothing was ever delegated in this scope: no manifest at all.
+          if (empty && !this.hasContent) continue;
+          if (!empty) this.hasContent = true;
           const text = serializeSidecar({
             chatId: this.chatId,
             sessionFile: this.scope.sessionFile,

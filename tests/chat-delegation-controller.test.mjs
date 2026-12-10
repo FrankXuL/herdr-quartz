@@ -539,7 +539,9 @@ test("closing the parent Chat while a session starts shuts the arriving host dow
   assert.equal(finished.error.name, "AbortError");
   assert.deepEqual({ sends, shuts: hosts.map(({ shuts }) => shuts) }, { sends: 0, shuts: [1] },
     "a host that arrived after the Chat closed is shut down, never sent to");
-  assert.equal(controller.runs[0].sessionClosed, true);
+  assert.equal(controller.runs[0].sessionClosed, false,
+    "a parent Chat close hibernates the session instead of ending it");
+  assert.equal(controller.sessionState(controller.runs[0].sessionId).status, "open");
 });
 
 test("concurrent follow-ups to one starting Delegated Session share a single host start", async () => {
