@@ -4,7 +4,9 @@ import test from "node:test";
 
 import {
   DelegationController,
+  QUOTE_HEADER,
   composeOutgoingMessage,
+  normalizeQuoteChip,
   parseQuotedMessage,
   quoteChipFromDelegationRun,
   quoteChipFromReply,
@@ -87,9 +89,9 @@ function moduleBody(source) {
 
 function loadComposerModule() {
   return new Function(
-    "TextareaState", "Textarea", "div", "v_flex", "h_flex", "alpha", "baseName", "fileChip", "icon", "thumbnail", "follow", "keyHint", "PLATFORM",
+    "TextareaState", "Textarea", "div", "v_flex", "h_flex", "alpha", "baseName", "fileChip", "icon", "thumbnail", "follow", "keyHint", "PLATFORM", "normalizeQuoteChip", "quoteChipLabel",
     `${moduleBody(composerSource)}\nreturn { Composer, skillToken, delegationToken, rank };`,
-  )(FakeTextareaState, FakeTextarea, element, element, element, () => ({}), (path) => path.split("/").at(-1), element, element, element, () => {}, () => null, { pasteChords: [], submitChord: "enter" });
+  )(FakeTextareaState, FakeTextarea, element, element, element, () => ({}), (path) => path.split("/").at(-1), element, element, element, () => {}, () => null, { pasteChords: [], submitChord: "enter" }, normalizeQuoteChip, quoteChipLabel);
 }
 
 function makeComposer() {
@@ -153,7 +155,7 @@ const cardsModule = new Function(
   "div", "v_flex", "h_flex", "absTime", "alpha", "baseName", "count", "duration", "fileChip", "icon", "money",
   "plural", "relTime", "shortPath", "skillsOf", "spinner", "thumbnail", "typedText", "unwrapHc", "PROVIDER_NAMES",
   "providerIcon", "blocks", "copyButton", "diffView", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
-  "groupCards", "groupSummary", "SPACE", "parseQuotedMessage", "quoteChipLabel",
+  "groupCards", "groupSummary", "SPACE", "QUOTE_HEADER", "parseQuotedMessage", "quoteChipLabel",
   `${moduleBody(cardsSource)}\nreturn { row, delegation: typeof delegation === "undefined" ? null : delegation };`,
 )(
   element, element, element, () => "", () => "#000000", (s) => s, String, String, element,
@@ -162,7 +164,7 @@ const cardsModule = new Function(
   () => element(), () => element(), () => element(), () => element(),
   (id, text) => { const el = element(); el.child(text); return el; }, () => element(),
   () => [], () => false, () => [], () => ({}), { slot: 20, slotGap: 4, card: 6, lineH: 22, bubble: { x: 14, y: 8, r: 14 } },
-  parseQuotedMessage, quoteChipLabel,
+  QUOTE_HEADER, parseQuotedMessage, quoteChipLabel,
 );
 
 function cardContext(extra = {}) {
@@ -231,7 +233,7 @@ test("a failed send restores the instruction and every attached Quote Chip", asy
     message: (error) => error?.message ?? String(error),
     composeOutgoingMessage,
   });
-  const toComposer = extractMethod(mainSource, "  toComposer(text, images = [], quotes = []) {");
+  const toComposer = extractMethod(mainSource, "  toComposer(text, images = [], quotes = []) {", { QUOTE_HEADER, parseQuotedMessage });
   const composer = makeComposer();
   const reply = quoteChipFromReply({ id: "a1", text: "Plan body" });
   composer.addQuote(reply);
@@ -376,4 +378,74 @@ test("the timeline renders Quote Chips compactly and reveals the quoted text onl
 
   const expanded = cardsModule.row({ id: "u1", kind: "item", item: user }, cardContext({ expanded: new Set(["quote:u1:0"]) }));
   assert.match(allText(expanded), /SECRET-PLAN-BODY/, "opening a chip reveals the quoted text");
+});
+
+test("a Delegation Run card shows the stripped prompt and compact Quote Chips instead of raw blocks", () => {
+  const text = composeOutgoingMessage("Apply the quoted plan", [quoteChipFromReply({ id: "a5", text: "Plan title\nSECRET-RUN-QUOTE" })]);
+  const run = { id: "d9", provider: "codex", label: "codex #1", text, status: "completed", result: "Done" };
+
+  const collapsed = cardsModule.row({ id: "d9", kind: "delegation", run }, cardContext());
+  const collapsedText = allText(collapsed);
+  assert.match(collapsedText, /Apply the quoted plan/, "the card summary is the user's instruction");
+  assert.match(collapsedText, /Primary Agent · reply · Plan title/, "the card renders a compact Quote Chip");
+  assert.doesNotMatch(collapsedText, /--- Quote · |--- End Quote ---/, "no raw serialization leaks into the timeline");
+  assert.doesNotMatch(collapsedText, /SECRET-RUN-QUOTE/, "the quoted body stays folded");
+
+  const chip = allNodes(collapsed).find((node) => node.idValue === "delegation-chip-d9-0");
+  assert.ok(chip?.click, "the card's Quote Chip previews on click");
+  chip.click({ stop_propagation() {} }, {});
+  const expanded = cardsModule.row({ id: "d9", kind: "delegation", run }, cardContext({ expanded: new Set(["delegation-quote:d9:0"]) }));
+  assert.match(allText(expanded), /SECRET-RUN-QUOTE/, "opening the chip reveals the quoted text");
+});
+
+test("a composer holding only a Quote Chip or image chip is not an empty context", () => {
+  const composer = makeComposer();
+  assert.equal(composer.context(), "HerdrChatEmpty", "a truly empty composer still hands keys to history");
+
+  composer.addQuote(quoteChipFromReply({ id: "a1", text: "Plan body" }));
+  assert.equal(composer.context(), "HerdrChatComposer", "a Quote Chip alone is content");
+  composer.dialogKeys = true;
+  assert.equal(composer.context(), "HerdrChatComposer", "a permission card must not steal Quote Chip-only drafts");
+  composer.dialogKeys = false;
+  composer.askCard = "permission";
+  assert.equal(composer.context(), "HerdrChatComposer", "an approval card must not own a Quote Chip-only draft");
+
+  const imageOnly = makeComposer();
+  imageOnly.addChip("/tmp/drop.png");
+  assert.equal(imageOnly.context(), "HerdrChatComposer", "an attached image alone is content");
+});
+
+test("a run whose result and error are blank offers no dead Quote back button", () => {
+  const blank = { id: "d4", provider: "codex", label: "codex #1", text: "Inspect", status: "completed", result: "   \n", error: null };
+  const card = cardsModule.row({ id: "d4", kind: "delegation", run: blank }, cardContext({ quoteDelegation() {} }));
+  assert.equal(allNodes(card).some((node) => node.idValue === "delegation-quote-d4"), false,
+    "blank results render no Quote back control");
+
+  const withError = { ...blank, id: "d5", result: "", error: "Provider exited" };
+  const errorCard = cardsModule.row({ id: "d5", kind: "delegation", run: withError }, cardContext({ quoteDelegation() {} }));
+  assert.ok(allNodes(errorCard).some((node) => node.idValue === "delegation-quote-d5"),
+    "a blank result with a real error still offers Quote back");
+  assert.equal(quoteChipFromDelegationRun(withError).text, "Provider exited");
+});
+
+test("a restored Quote Chip and a freshly quoted reply normalize to one chip", () => {
+  const composer = makeComposer();
+  const reply = quoteChipFromReply({ id: "a1", text: "Plan body" });
+  composer.addQuote(reply);
+
+  const restored = parseQuotedMessage(composeOutgoingMessage("Apply", [reply])).quotes[0];
+  assert.equal(restored.id, "parsed:0", "a restored chip carries a draft id");
+  composer.addQuote(restored);
+  assert.equal(composer.quotes.length, 1, "the same source, label and text is not attached twice");
+
+  composer.addQuote(quoteChipFromDelegationRun({ id: "d1", label: "codex #1", result: "Plan body" }));
+  assert.equal(composer.quotes.length, 2, "a different source with the same text stays distinct");
+  assert.deepEqual(composer.quotes.map((q) => q.id), [reply.id, "run:d1"]);
+});
+
+test("Quote Chip detection reuses the shared header literal", () => {
+  assert.equal(QUOTE_HEADER, "--- Quote · ");
+  assert.equal(composeOutgoingMessage("Go", []).includes(QUOTE_HEADER), false);
+  assert.equal(composeOutgoingMessage("Go", [quoteChipFromReply({ id: "a1", text: "Plan" })]).includes(QUOTE_HEADER), true);
+  assert.equal(normalizeQuoteChip({ source: "Delegation Run", label: "codex #1", text: "  body  " }).text, "  body");
 });

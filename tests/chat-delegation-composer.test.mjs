@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { DelegationController } from "../mods/chat/delegation.js";
+import { DelegationController, normalizeQuoteChip, quoteChipLabel } from "../mods/chat/delegation.js";
 
 const composerSource = await readFile(new URL("../mods/chat/composer.js", import.meta.url), "utf8");
 const menusSource = await readFile(new URL("../mods/chat/menus.js", import.meta.url), "utf8");
@@ -75,9 +75,9 @@ function moduleBody(source) {
 
 function loadComposerModule() {
   return new Function(
-    "TextareaState", "Textarea", "div", "v_flex", "h_flex", "alpha", "baseName", "fileChip", "icon", "thumbnail", "follow", "keyHint", "PLATFORM",
+    "TextareaState", "Textarea", "div", "v_flex", "h_flex", "alpha", "baseName", "fileChip", "icon", "thumbnail", "follow", "keyHint", "PLATFORM", "normalizeQuoteChip", "quoteChipLabel",
     `${moduleBody(composerSource)}\nreturn { Composer, skillToken, delegationToken, rank };`,
-  )(FakeTextareaState, FakeTextarea, element, element, element, () => ({}), (path) => path.split("/").at(-1), element, element, element, () => {}, () => null, { pasteChords: [], submitChord: "enter" });
+  )(FakeTextareaState, FakeTextarea, element, element, element, () => ({}), (path) => path.split("/").at(-1), element, element, element, () => {}, () => null, { pasteChords: [], submitChord: "enter" }, normalizeQuoteChip, quoteChipLabel);
 }
 
 function makeComposer({ skills = [] } = {}) {

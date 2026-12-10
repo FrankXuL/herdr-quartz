@@ -15,7 +15,7 @@ import { absTime, alpha, baseName, count, duration, fileChip, icon, money, plura
 import { blocks, copyButton, diffView, outputBox, prose, textDiff } from "./rich.js";
 import { cardLive, defaultOpen, groupCards, groupSummary } from "./rows.js";
 import { SPACE } from "./space.js";
-import { parseQuotedMessage, quoteChipLabel } from "./delegation.js";
+import { QUOTE_HEADER, parseQuotedMessage, quoteChipLabel } from "./delegation.js";
 
 const MAX_LINES = 400;
 
@@ -119,7 +119,7 @@ function user(it, c) {
   // Quote Chips travel inside the text as structured blocks. The timeline shows
   // them as compact, expandable chips: the full quote stays one click away and
   // never floods the conversation.
-  const quoted = typeof text === "string" && text.includes("--- Quote · ") ? parseQuotedMessage(text) : null;
+  const quoted = typeof text === "string" && text.includes(QUOTE_HEADER) ? parseQuotedMessage(text) : null;
   const quotes = quoted?.quotes ?? [];
   const message = quotes.length ? quoted.instruction : text;
   const quoteRow = quotes.length ? v_flex().gap(4).children(quotes.map((q, i) => {
@@ -417,9 +417,10 @@ export function delegation(r, c) {
   const status = DELEGATION_STATUS[run.status] ?? run.status ?? "Queued";
   const statusColor = run.status === "failed" ? t.ansi1 : active ? t.working : run.status === "stopped" ? t.dim : t.ansi2;
   const label = run.label || PROVIDER_NAMES[run.provider] || run.provider || "Agent";
-  // A finished run's result or error can be quoted back by hand: the Delegation
-  // Run never injects itself into the Primary Agent (ADR-0002).
-  const quotable = (run.result != null || run.error != null) && !active;
+  // A finished run's result or error that actually has text can be quoted back
+  // by hand: the Delegation Run never injects itself (ADR-0002).
+  const quotableText = [run.result, run.error].map((value) => detailText(value).trim()).find(Boolean) ?? "";
+  const quotable = Boolean(quotableText) && !active;
   const head = h_flex().id(`delegation-${run.id}`).h(34).px(10).gap(8).items_center()
     .child(providerIcon(run.provider, 14))
     .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(t.foreground).child(label))
@@ -430,7 +431,26 @@ export function delegation(r, c) {
     .when(active, (e) => e.child(h_flex().id(`delegation-stop-${run.id}`).flex_none().px(7).h(22).items_center().rounded(6)
       .cursor_pointer().text_size(11.5).text_color(t.ansi1).hover((s) => s.bg(t.hover)).child("Stop")
       .on_click((_e, cx) => { cx.stop_propagation(); c.stopDelegation(run.id, cx); })));
-  const summary = String(run.text ?? "").replace(/\s+/g, " ").trim();
+  // The dispatched prompt may carry Quote Chips. Show its instruction as the
+  // card's summary, and the quotes as compact chips that expand on demand,
+  // instead of letting the raw serialized blocks flood the timeline.
+  const prompt = String(run.text ?? "");
+  const quoted = prompt.includes(QUOTE_HEADER) ? parseQuotedMessage(prompt) : null;
+  const summary = (quoted?.quotes?.length ? quoted.instruction : prompt).replace(/\s+/g, " ").trim();
+  const quoteChips = quoted?.quotes?.length ? h_flex().px(10).pb(6).gap(5).flex_wrap().children(quoted.quotes.map((quote, i) => {
+    const key = `delegation-quote:${run.id}:${i}`;
+    const open = c.expanded.has(key);
+    return v_flex().gap(2)
+      .child(h_flex().id(`delegation-chip-${run.id}-${i}`).flex_none().gap(5).items_center().rounded(6).px(7).py(2)
+        .bg(alpha(t.accent, 0.12)).text_color(t.accent).text_size(11).cursor_pointer().hover((s) => s.bg(alpha(t.accent, 0.2)))
+        .tooltip(open ? "Hide the quoted text" : "Preview the quoted text")
+        .on_click((_e, cx) => c.toggle(key, cx))
+        .child(icon(quote.source === "Delegation Run" ? "bot" : "message", 11))
+        .child(div().max_w(240).truncate().child(quoteChipLabel(quote)))
+        .child(icon(open ? "chevron-up" : "chevron-down", 10)))
+      .when(open, (e) => e.child(div().id(`delegation-chip-text-${run.id}-${i}`).pl(6).text_size(12).line_height("18px").text_color(t.muted)
+        .child(prose(`delegation-chip-prose-${run.id}-${i}`, quote.text || " ", c.openLink))));
+  })) : null;
   const details = [];
   if (open && run.error != null) details.push(h_flex().flex_wrap().gap(6).items_start()
     .child(div().flex_none().text_size(11.5).text_color(t.ansi1).child("Error"))
@@ -444,6 +464,7 @@ export function delegation(r, c) {
     .border_color(run.status === "failed" ? alpha(t.ansi1, 0.45) : t.border).bg(t.surface)
     .child(head)
     .when(Boolean(summary), (e) => e.child(div().px(10).pb(4).min_w(0).truncate().text_size(11.5).text_color(t.muted).child(summary)))
+    .when(Boolean(quoteChips), (e) => e.child(quoteChips))
     .when(Boolean(progress), (e) => e.child(h_flex().px(10).pb(7).gap(6).items_center().text_size(11.5).text_color(t.dim)
       .child(active ? spinner(10, statusColor) : div().w(10).flex_none())
       .child(div().min_w(0).truncate().child(progress))))

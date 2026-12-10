@@ -17,6 +17,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea } from "gpui-base";
 import { alpha, baseName, fileChip, icon, thumbnail } from "./util.js";
+import { normalizeQuoteChip, quoteChipLabel } from "./delegation.js";
 import { follow } from "./menus.js";
 import { keyHint } from "./shortcuts.js";
 import { PLATFORM } from "./platform.js";
@@ -94,7 +95,7 @@ export class Composer {
     this.value = "";
     this.cursor = 0; // where the last edit ended: the state has no getter for it
     this.chips = []; // {path, size, label, pending}: `size` as the host reads it (protocol.md v3.7), else null
-    this.quotes = []; // Quote Chips: {id, source, label, text, ref} handed over explicitly
+    this.quotes = []; // Quote Chips: {id, source, label, text} handed over explicitly
     this.quotePreview = new Set(); // Quote Chip ids whose quoted text is expanded in the tray
     this.menu = null; // {kind: "slash"|"mentions"|"files", query, items, sel, start}
     this.history = null; // {list, i, text}
@@ -359,15 +360,14 @@ export class Composer {
 
   // A Quote Chip is attached from a Primary Agent reply or a Delegation Run
   // result; the same source twice stays one chip so the handoff stays legible.
+  // Restored drafts and freshly quoted replies normalize to the same chip even
+  // when their ids differ, so compare the visible identity too.
   addQuote(chip) {
     if (!chip) return null;
-    const quote = {
-      id: String(chip.id ?? `${chip.source ?? "Primary Agent"}:${chip.label ?? "reply"}`),
-      source: chip.source === "Delegation Run" ? "Delegation Run" : "Primary Agent",
-      label: String(chip.label ?? "reply"),
-      text: String(chip.text ?? ""),
-    };
-    if (!this.quotes.some((q) => q.id === quote.id)) this.quotes.push(quote);
+    const quote = normalizeQuoteChip(chip);
+    const duplicate = this.quotes.some((q) => q.id === quote.id
+      || (q.source === quote.source && q.label === quote.label && q.text === quote.text));
+    if (!duplicate) this.quotes.push(quote);
     return quote;
   }
 
@@ -394,10 +394,14 @@ export class Composer {
   }
 
   context() {
+    // Text, an image chip or a Quote Chip is content: a draft that only carries
+    // handed-over context is not "empty" and must not hand ↑↓ to history or
+    // let a dialog card steal the keyboard.
+    const content = Boolean(this.value.trim() || this.chips.length || this.quotes.length);
     // A menu, or a select/confirm dialog while nothing is typed: ↑ ↓ Enter choose.
-    if (this.menu?.items?.length || (this.dialogKeys && !this.value.trim())) return "HerdrChatMenu";
-    if (this.askCard && !this.value.trim()) return this.askCard === "questions" ? "HerdrChatQuestions" : "HerdrChatAsk";
-    if (!this.value.trim() || (this.history && this.value === this.history.text)) return "HerdrChatEmpty";
+    if (this.menu?.items?.length || (this.dialogKeys && !content)) return "HerdrChatMenu";
+    if (this.askCard && !content) return this.askCard === "questions" ? "HerdrChatQuestions" : "HerdrChatAsk";
+    if (!content || (this.history && this.value === this.history.text)) return "HerdrChatEmpty";
     return "HerdrChatComposer";
   }
 
@@ -484,7 +488,7 @@ export class Composer {
         .tooltip(open ? "Hide the quoted text" : "Preview the quoted text")
         .on_click((_e, cx) => { cx.stop_propagation(); this.toggleQuotePreview(quote.id); cx.notify(); })
         .child(icon(quote.source === "Delegation Run" ? "bot" : "message", 11))
-        .child(div().max_w(220).truncate().child(`${quote.source} · ${quote.label}`))
+        .child(div().max_w(220).truncate().child(quoteChipLabel(quote)))
         .child(remove);
       return v_flex().id(`quote-row-${quote.id}`).flex_none().max_w_full().gap(3).child(chip)
         .when(open, (e) => e.child(div().id(`quote-preview-${quote.id}`).pl(9).pr(4).text_size(11).line_height("16px").text_color(t.dim)

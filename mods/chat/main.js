@@ -34,7 +34,7 @@ import { getDoc, hideHost, locate } from "./hostpane.js";
 import { SHORTCUTS, actionName, chordOf, errors as keyErrors, keyHint, loadShortcuts, shortcuts, withKey } from "./shortcuts.js";
 import { keepKeys } from "./keymap.js";
 import { Connection, NotTaken, delegationAdapter, readConfig, readRegistry, registeredHost, runsHost } from "./connection.js";
-import { DelegationController, composeOutgoingMessage, parseQuotedMessage, quoteChipFromReply, quoteChipFromDelegationRun } from "./delegation.js";
+import { DelegationController, QUOTE_HEADER, composeOutgoingMessage, parseQuotedMessage, quoteChipFromReply, quoteChipFromDelegationRun } from "./delegation.js";
 import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
 import { findMatches, stepMatch } from "./find.js";
@@ -950,7 +950,7 @@ export default class HerdrChat extends View {
   toComposer(text, images = [], quotes = []) {
     // Text the host hands back may still carry the structured Quote Chip blocks
     // of a rejected send: they return to the tray, never as raw markup in the input.
-    const parsed = typeof text === "string" && text.includes("--- Quote · ") ? parseQuotedMessage(text) : null;
+    const parsed = typeof text === "string" && text.includes(QUOTE_HEADER) ? parseQuotedMessage(text) : null;
     const body = parsed?.quotes.length ? parsed.instruction : text;
     const now = this.composer.value.replace(/\s+$/, "");
     if (body) this.composer.set(now.trim() ? `${now}\n\n${body}` : body);
@@ -1812,7 +1812,7 @@ export default class HerdrChat extends View {
   editResend(it, cx) {
     const env = /^\s*<hc from="[^"]*"[^>]*>([\s\S]*?)<\/hc>\s*$/.exec(it.text ?? "");
     const typed = env ? env[1] : typedText(it);
-    const parsed = typed.includes("--- Quote · ") ? parseQuotedMessage(typed) : null;
+    const parsed = typed.includes(QUOTE_HEADER) ? parseQuotedMessage(typed) : null;
     this.composer.set(parsed?.quotes.length ? parsed.instruction : typed);
     for (const quote of parsed?.quotes ?? []) this.composer.addQuote(quote);
     this.composer.focus();

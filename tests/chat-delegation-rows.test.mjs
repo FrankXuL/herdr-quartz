@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import { buildRows } from "../mods/chat/rows.js";
-import { parseQuotedMessage, quoteChipLabel } from "../mods/chat/delegation.js";
+import { QUOTE_HEADER, parseQuotedMessage, quoteChipLabel } from "../mods/chat/delegation.js";
 
 const state = (phase = "idle") => ({ phase, dialog: null });
 const tool = (id, ts, extra = {}) => ({ id, kind: "tool", ts, title: id, status: "completed", ...extra });
@@ -115,7 +115,7 @@ const cardsModule = new Function(
   "div", "v_flex", "h_flex", "absTime", "alpha", "baseName", "count", "duration", "fileChip", "icon", "money",
   "plural", "relTime", "shortPath", "skillsOf", "spinner", "thumbnail", "typedText", "unwrapHc", "PROVIDER_NAMES",
   "providerIcon", "blocks", "copyButton", "diffView", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
-  "groupCards", "groupSummary", "SPACE", "parseQuotedMessage", "quoteChipLabel",
+  "groupCards", "groupSummary", "SPACE", "QUOTE_HEADER", "parseQuotedMessage", "quoteChipLabel",
   `${cardsSource.replace(/^import .+\n/gm, "").replace(/^export /gm, "")}\nreturn { row, delegation: typeof delegation === "undefined" ? null : delegation };`,
 ) (
   fakeElement, fakeElement, fakeElement, () => "", () => "#000000", (s) => s, String, String, fakeElement,
@@ -125,7 +125,7 @@ const cardsModule = new Function(
   () => fakeElement(), () => fakeElement(), () => fakeElement(), () => fakeElement(),
   (id, text) => { proseCalls.push([id, text]); const el = fakeElement(); el.child(text); return el; }, () => fakeElement(),
   () => [], () => false, () => [], () => ({}), { slot: 20, slotGap: 4, card: 6, lineH: 22 },
-  parseQuotedMessage, quoteChipLabel,
+  QUOTE_HEADER, parseQuotedMessage, quoteChipLabel,
 );
 
 function renderDelegation(row, context) {

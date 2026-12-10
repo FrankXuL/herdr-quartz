@@ -57,7 +57,7 @@ export function quoteChipFromDelegationRun(run) {
     id: `run:${run?.id ?? "delegation"}`,
     source: "Delegation Run",
     label: String(run?.label ?? run?.provider ?? "result"),
-    text: run?.result ?? run?.error ?? "",
+    text: quoteText(run?.result) || quoteText(run?.error),
   });
 }
 
