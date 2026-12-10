@@ -15,7 +15,7 @@ const STATUS_W = (text) => Math.min(STATUS_MAX, [...text].length) * 6.3 + 18;
 
 function ring(pct, t) {
   const p = Math.max(0, Math.min(100, Math.round((pct ?? 0) / 5) * 5));
-  const color = pct > 90 ? t.ansi1 : pct > 75 ? t.blocked : t.muted;
+  const color = pct >= 85 ? t.ansi1 : pct > 75 ? t.blocked : t.muted;
   return svg(`mods/${MOD}/icons/ring/${p}.svg`).size(14).flex_none().text_color(color);
 }
 
@@ -94,27 +94,50 @@ export function footerControls(v, t, { width }) {
       .child(icon("shield", 12.5)).when(!iconOnly, (e) => e.child(div().max_w(tier === "md" ? 80 : 120).truncate().child(label))).child(chevron()));
     drawn.push("permission");
   }
+  const serviceTierW = serviceTierChip
+    ? small ? 12 + 12.5 + 2
+      : 2 + 16 + 12.5 + 12 + Math.min(serviceLabel.length * 6.8, tier === "md" ? 80 : 120) + 11
+    : 0;
   const u = s.usage;
   const cost = caps?.cost === false || tier !== "full" ? null : u?.cost ?? null;
-  if (u && (u.percent != null || cost != null)) {
-    const win = u.contextWindow ?? s.model?.contextWindow ?? null;
+  const rawWin = u?.contextWindow ?? s.model?.contextWindow ?? null;
+  const win = typeof rawWin === "number" && Number.isFinite(rawWin) ? rawWin : null;
+  const used = typeof u?.contextTokens === "number" && Number.isFinite(u.contextTokens) ? u.contextTokens : null;
+  const rawPercent = typeof u?.percent === "number" && Number.isFinite(u.percent)
+    ? u.percent
+    : used != null && win > 0 ? used / win * 100 : null;
+  const contextPct = rawPercent == null ? null : Math.max(0, Math.min(100, rawPercent));
+  const telemetry = s.telemetry ?? null;
+  const rate = typeof telemetry?.rate === "number" && Number.isFinite(telemetry.rate) ? telemetry.rate : null;
+  const rateLabel = rate == null ? null : `${telemetry.rateEstimated === true ? "~" : ""}${Math.round(rate)} tok/s`;
+  const hasContext = contextPct != null || cost != null;
+  const contextW = hasContext ? (cost != null ? 90 : 50) : 0;
+  const baseLeftW = 20 + Math.min(name.length * 6.8, tier === "md" ? 120 : 180) + 46 + (thinkingChip ? 80 : 0)
+    + serviceTierW + (modes.length ? (tier === "md" ? 80 : 100) : 0) + contextW;
+  const rateSpace = rateLabel ? rateLabel.length * 6.3 + (hasContext ? 4 : 18) : 0;
+  const showRate = Boolean(rateLabel) && !small && width >= baseLeftW + rateSpace + 40;
+  if (hasContext || showRate) {
     const tip = [
-      u.percent != null ? `${Math.round(u.percent)}% of the context window` : null,
-      u.contextTokens != null ? `${count(u.contextTokens)}${win ? ` / ${count(win)}` : ""} tokens` : null,
+      contextPct != null ? `${Math.round(contextPct)}% of the context window` : null,
+      used != null ? `${count(used)}${win ? ` / ${count(win)}` : ""} tokens` : win != null ? `${count(win)} token window` : null,
+      rateLabel,
+      telemetry?.streaming === true ? "Streaming" : null,
+      typeof telemetry?.ttftMs === "number" && Number.isFinite(telemetry.ttftMs) ? `TTFT ${Math.round(telemetry.ttftMs)} ms` : null,
+      typeof telemetry?.cacheHitPct === "number" && Number.isFinite(telemetry.cacheHitPct) ? `Cache ${Math.round(telemetry.cacheHitPct)}%` : null,
+      typeof telemetry?.outputTokens === "number" && Number.isFinite(telemetry.outputTokens) ? `Output ${count(telemetry.outputTokens)} tokens` : null,
+      contextPct >= 85 ? "High context (85%+): use /compact to free space" : null,
       (caps?.cost === false ? null : u?.cost ?? null) != null ? `${money(u.cost)} this session` : null,
     ].filter(Boolean).join(" · ");
     left.push(chipEl("chip-context", t, { tip }).when(tiny, (e) => e.px(6))
-      .when(u.percent != null, (e) => e.child(ring(u.percent, t)).when(!small, (x) => x.child(div().text_size(11.5).child(`${Math.round(u.percent)}%`))))
+      .when(contextPct != null, (e) => e.child(ring(contextPct, t)).when(!small, (x) => x.child(div().text_size(11.5).text_color(contextPct >= 85 ? t.ansi1 : t.muted).child(`${Math.round(contextPct)}%`))))
+      .when(showRate, (e) => e.child(div().text_size(10.5).text_color(t.dim).child(rateLabel)))
       .when(cost != null, (e) => e.child(div().text_size(11.5).text_color(t.dim).child(money(cost)))));
     drawn.push("context", ...(cost != null ? ["cost"] : []));
   }
   v.footerChips = drawn;
   // Statuses: as many chips as fit, then "+N".
-  const serviceTierW = serviceTierChip
-    ? small ? 12 + 12.5 + 2
-      : 2 + 16 + 12.5 + 12 + Math.min(serviceLabel.length * 6.8, tier === "md" ? 80 : 120) + 11
-    : 0;
-  const leftW = 20 + Math.min(name.length * 6.8, tier === "md" ? 120 : 180) + 46 + (thinkingChip ? 80 : 0) + serviceTierW + (modes.length ? (tier === "md" ? 80 : 100) : 0) + (u ? (cost != null ? 90 : 50) : 0);
+  const rateW = showRate ? rateLabel.length * 6.3 + 4 : 0;
+  const leftW = baseLeftW + rateW;
   let room = tier === "xs" || tier === "sm" ? 0 : Math.max(0, width - leftW - 40);
   const list = caps?.extensionUi === false ? [] : v.visibleStatuses();
   const shown = [];

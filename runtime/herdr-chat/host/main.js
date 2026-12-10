@@ -3,6 +3,7 @@ import { createRequire as __herdrChatRequire } from 'node:module'; const require
 import { answerAgyElicitation, handleAgyElicitationRequest } from "./agy-elicitation.js";
 import { normalizeAgyCommands } from "./agy-skills.js";
 import { appHomeFromArgs, loadProviderFactories } from "./providers-loader.js";
+import { createTelemetryState, observeTelemetryEvent, telemetryPayload } from "./telemetry.js";
 var __create = Object.create;
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -161099,6 +161100,7 @@ var Chat = class {
   opts;
   adapter;
   state;
+  telemetry = createTelemetryState();
   timeline;
   render;
   warm = Promise.resolve();
@@ -161163,6 +161165,7 @@ var Chat = class {
       serviceTier: null,
       plan: null,
       usage: null,
+      telemetry: telemetryPayload(this.telemetry),
       queue: { steering: [], followUp: [] },
       dialog: null,
       dialogsPending: 0,
@@ -161488,6 +161491,7 @@ var Chat = class {
       }
     } else if (this.state.historyPending) this.set({ historyPending: false });
     if (info.streaming && !this.runActive) {
+      this.observeTelemetry({ type: "run_started" });
       this.runActive = true;
       this.adapter.watchRun?.();
     }
@@ -161531,6 +161535,7 @@ var Chat = class {
     for (const t of this.startupTimers) clearTimeout(t);
     this.clearDialogs(false);
     const wasStarting = this.state.phase === "starting";
+    this.observeTelemetry({ type: "run_settled" });
     this.runActive = false;
     this.expectRun = 0;
     this.timeline.autonomous = false;
@@ -161556,6 +161561,7 @@ Send a message or use /reload to restart ${this.agent} on this session.`);
     this.stopping = true;
     this.generation++;
     await this.adapter.dispose();
+    this.observeTelemetry({ type: "run_settled" });
     this.runActive = false;
     this.expectRun = 0;
     this.clearDialogs(false);
@@ -161572,7 +161578,17 @@ Send a message or use /reload to restart ${this.agent} on this session.`);
     return Promise.race([this.ready, new Promise((r2) => setTimeout(r2, timeoutMs))]);
   }
   // ---------------------------------------------------------------- events
+  updateTelemetry(telemetry) {
+    this.telemetry = telemetry;
+    this.set({ telemetry: telemetryPayload(telemetry) });
+  }
+  observeTelemetry(ev, at = Date.now()) {
+    const telemetry = observeTelemetryEvent(this.telemetry, ev, at, this.adapter.id);
+    if (telemetry !== this.telemetry) this.updateTelemetry(telemetry);
+  }
   onEvent(ev) {
+    if (ev.type === "run_started" || ev.type === "run_turn_started" || ev.type === "run_settled"
+      || ev.type === "assistant_start" || ev.type === "assistant_delta" || ev.type === "assistant_end" || ev.type === "codex_usage") this.observeTelemetry(ev);
     switch (ev.type) {
       case "heartbeat":
         this.activity++;
@@ -161587,6 +161603,9 @@ Send a message or use /reload to restart ${this.agent} on this session.`);
         this.setCause(ev.text);
         return;
       case "turn_end":
+        this.refreshStats();
+        return;
+      case "usage_update":
         this.refreshStats();
         return;
       case "queue_changed":
@@ -166528,12 +166547,25 @@ function planStatus(s) {
   return s === "completed" ? "completed" : s === "inProgress" || s === "in_progress" ? "in_progress" : "pending";
 }
 function usageOf3(b) {
-  const cached2 = Math.max(0, b.cachedInputTokens ?? 0);
-  return { input: Math.max(0, (b.inputTokens ?? 0) - cached2), output: b.outputTokens ?? 0, cacheRead: cached2, cacheWrite: b.cacheWriteInputTokens ?? 0, cost: null };
+  const cacheRead = Math.max(0, b.cachedInputTokens ?? 0);
+  const cacheWrite = Math.max(0, b.cacheWriteInputTokens ?? 0);
+  return { input: Math.max(0, (b.inputTokens ?? 0) - cacheRead - cacheWrite), output: Math.max(0, b.outputTokens ?? 0), cacheRead, cacheWrite, cost: null };
 }
 function addUsage2(a, b) {
   if (!a) return b;
   return { input: a.input + b.input, output: a.output + b.output, cacheRead: a.cacheRead + b.cacheRead, cacheWrite: a.cacheWrite + b.cacheWrite, cost: null };
+}
+function subtractUsage3(current, previous) {
+  return {
+    input: Math.max(0, current.input - previous.input),
+    output: Math.max(0, current.output - previous.output),
+    cacheRead: Math.max(0, current.cacheRead - previous.cacheRead),
+    cacheWrite: Math.max(0, current.cacheWrite - previous.cacheWrite),
+    cost: null,
+  };
+}
+function hasUsage3(usage) {
+  return usage.input > 0 || usage.output > 0 || usage.cacheRead > 0 || usage.cacheWrite > 0;
 }
 var CodexMapper = class {
   opts;
@@ -166541,6 +166573,14 @@ var CodexMapper = class {
   mainThread = null;
   /** Subagent thread id -> the spawn call id its events nest under. */
   childParents = /* @__PURE__ */ new Map();
+  /** Spawn items stay open until their receiver threads finish, even if the spawn call itself returned. */
+  spawnCalls = /* @__PURE__ */ new Map();
+  /** Last terminal state observed for each child thread. */
+  childStates = /* @__PURE__ */ new Map();
+  /** Child item lifecycle shared by pushed notifications and pulled snapshots. */
+  childItems = /* @__PURE__ */ new Map();
+  childTurnsCompleted = /* @__PURE__ */ new Set();
+  collabStatuses = /* @__PURE__ */ new Map();
   segments = /* @__PURE__ */ new Map();
   // thread id -> open segment
   tools = /* @__PURE__ */ new Map();
@@ -166555,14 +166595,64 @@ var CodexMapper = class {
   constructor(opts = {}) {
     this.opts = opts;
   }
-  reset(mainThread) {
+  reset(mainThread, emitAll) {
+    const events = this.mainThread
+      ? this.turnCompleted(this.mainThread, { status: "interrupted" })
+      : [];
+    events.push(...this.clearCollabStatuses());
     this.mainThread = mainThread;
     this.childParents.clear();
+    this.spawnCalls.clear();
+    this.childStates.clear();
+    this.childItems.clear();
+    this.childTurnsCompleted.clear();
     this.segments.clear();
     this.tools.clear();
     this.planText.clear();
     this.pendingUsage.clear();
     this.usage.clear();
+    if (events.length) emitAll?.(events);
+    return events;
+  }
+  clearCollabStatus(itemId) {
+    const key = `codex-collab:${itemId}`;
+    if (!this.collabStatuses.delete(key)) return [];
+    return [{ type: "status", key, text: null }];
+  }
+  clearCollabStatuses(threadId) {
+    const out = [];
+    for (const [key, owner] of this.collabStatuses) {
+      if (threadId !== void 0 && owner !== threadId) continue;
+      this.collabStatuses.delete(key);
+      out.push({ type: "status", key, text: null });
+    }
+    return out;
+  }
+  setCollabStatus(threadId, itemId, text) {
+    const key = `codex-collab:${itemId}`;
+    this.collabStatuses.set(key, threadId);
+    return { type: "status", key, text };
+  }
+  closeCollabActions(thread, turn) {
+    const status = str4(turn?.status);
+    const note = status === "interrupted" ? "Interrupted." : status === "failed"
+      ? str4(turn?.error?.message) ?? "Parent turn failed before the action result was observed."
+      : "Parent turn ended before the action result was observed.";
+    const out = [];
+    for (const [id, tool] of [...this.tools]) {
+      if (tool.thread !== thread || tool.name !== "collabAgentToolCall" || tool.args?.tool === "spawnAgent") continue;
+      this.tools.delete(id);
+      const item = { type: "collabAgentToolCall", id, ...tool.args, status: status === "interrupted" ? "interrupted" : "failed" };
+      out.push(...this.stampItem(thread, item, [{
+        type: "tool_ended",
+        callId: id,
+        name: tool.name,
+        args: tool.args,
+        isError: true,
+        output: note
+      }], "completed"));
+    }
+    return out;
   }
   /** Whether events of this thread are shown: the main thread and known subagents. */
   known(threadId) {
@@ -166574,6 +166664,116 @@ var CodexMapper = class {
   /** The parent call of a subagent thread. */
   parentOf(threadId) {
     return threadId ? this.childParents.get(threadId) : void 0;
+  }
+  registerSpawn(thread, item) {
+    const prev = this.spawnCalls.get(item.id);
+    const states = item.agentsStates && typeof item.agentsStates === "object" ? item.agentsStates : {};
+    const receivers = new Set([
+      ...(prev?.receivers ?? []),
+      ...(Array.isArray(item.receiverThreadIds) ? item.receiverThreadIds.filter((id) => typeof id === "string") : []),
+      ...Object.keys(states)
+    ]);
+    for (const id of receivers) this.childParents.set(id, item.id);
+    for (const [id, state] of Object.entries(states)) {
+      if (this.isTerminalChildState(state?.status)) this.childStates.set(id, { status: state.status, message: str4(state.message) });
+    }
+    this.spawnCalls.set(item.id, { thread, item, receivers, completed: prev?.completed ?? false });
+  }
+  isTerminalChildState(status) {
+    return status === "completed" || status === "errored" || status === "interrupted" || status === "shutdown" || status === "notFound";
+  }
+  spawnDone(id) {
+    const spawn = this.spawnCalls.get(id);
+    return !!spawn && [...spawn.receivers].every((threadId) => this.isTerminalChildState(this.childStates.get(threadId)?.status));
+  }
+  finishSpawn(id) {
+    const spawn = this.spawnCalls.get(id);
+    if (!spawn || !spawn.completed || !this.spawnDone(id)) return [];
+    this.spawnCalls.delete(id);
+    const item = { ...spawn.item, agentsStates: { ...(spawn.item.agentsStates ?? {}) } };
+    for (const threadId of spawn.receivers) {
+      const state = this.childStates.get(threadId);
+      if (state) item.agentsStates[threadId] = { status: state.status, message: state.message ?? null };
+    }
+    const open = this.tools.get(id);
+    this.tools.delete(id);
+    const result = toolResult(item, open?.output ?? "", this.opts.readImage);
+    const errorState = [...spawn.receivers].some((threadId) => {
+      const status = this.childStates.get(threadId)?.status;
+      return this.isTerminalChildState(status) && status !== "completed";
+    });
+    return [
+      ...(open ? [] : [{ type: "tool_started", callId: id, name: "collabAgentToolCall", args: toolArgs(item) }]),
+      {
+        type: "tool_ended",
+        callId: id,
+        name: "collabAgentToolCall",
+        args: toolArgs(item),
+        isError: result.isError || errorState,
+        ...result.declined ? { declined: true } : {},
+        output: result.output,
+        ...result.images.length ? { images: result.images } : {},
+        result: item,
+        ...num4(item.durationMs) !== void 0 ? { durationMs: num4(item.durationMs) } : {}
+      }
+    ];
+  }
+  childCompleted(threadId, status, message) {
+    this.childStates.set(threadId, { status, ...message ? { message } : {} });
+    const out = [];
+    for (const [id, spawn] of [...this.spawnCalls]) if (spawn.receivers.has(threadId)) out.push(...this.finishSpawn(id));
+    return out;
+  }
+  settlePendingSpawns(thread, turn) {
+    const status = str4(turn?.status);
+    const childStatus = status === "failed" ? "errored" : status === "interrupted" ? "interrupted" : "shutdown";
+    const message = str4(turn?.error?.message) ?? (status === "failed"
+      ? "Parent turn failed before agent completion was observed."
+      : status === "interrupted"
+        ? "Parent turn was interrupted before agent completion was observed."
+        : "Parent turn ended before agent completion was observed.");
+    const out = [];
+    const depth = new Map([[thread, 0]]);
+    let expanded = true;
+    while (expanded) {
+      expanded = false;
+      for (const [childThread, spawnId] of this.childParents) {
+        const parent = this.spawnCalls.get(spawnId);
+        const parentDepth = parent ? depth.get(parent.thread) : void 0;
+        if (parentDepth === void 0 || depth.has(childThread)) continue;
+        depth.set(childThread, parentDepth + 1);
+        expanded = true;
+      }
+    }
+    const pending = thread === this.mainThread
+      ? [...this.spawnCalls].reverse()
+      : [...this.spawnCalls].filter(([, spawn]) => depth.has(spawn.thread)).sort(([, a], [, b]) => depth.get(b.thread) - depth.get(a.thread));
+    for (const [id, spawn] of pending) {
+      if (!spawn.completed) {
+        const itemStatus = str4(spawn.item?.status);
+        if (!this.isTerminalChildState(itemStatus) && itemStatus !== "declined") {
+          spawn.item = { ...spawn.item, status: status === "interrupted" ? "interrupted" : "failed" };
+        }
+        spawn.completed = true;
+      }
+      for (const threadId of spawn.receivers) {
+        if (this.isTerminalChildState(this.childStates.get(threadId)?.status)) continue;
+        out.push(...this.childCompleted(threadId, childStatus, message));
+      }
+      out.push(...this.finishSpawn(id));
+    }
+    return out;
+  }
+  closeChild(threadId, status = "shutdown") {
+    const out = [];
+    this.closeSegment(threadId, out, "aborted");
+    for (const [id, tool] of [...this.tools]) {
+      if (tool.thread !== threadId) continue;
+      this.tools.delete(id);
+      out.push({ type: "tool_ended", callId: id, name: tool.name, args: tool.args, isError: true, output: tool.output + (tool.output ? "\n" : "") + "Agent closed." });
+    }
+    const parentEvents = this.childCompleted(threadId, status, "Agent closed.");
+    return [...this.stamp(threadId, out), ...parentEvents];
   }
   /** Children spawned so far: [thread id, spawn call id]. */
   children() {
@@ -166587,13 +166787,125 @@ var CodexMapper = class {
   get openToolIds() {
     return [...this.tools.keys()];
   }
-  stamp(thread, evs) {
-    const parent = this.parentOf(thread);
+  stamp(thread, evs, parentOverride) {
+    const parent = parentOverride === void 0 ? this.parentOf(thread) : parentOverride;
     for (const e of evs) {
       if (parent && e.parent === void 0 && e.type !== "plan") e.parent = parent;
       if (this.ts !== void 0 && e.ts === void 0) e.ts = this.ts;
     }
     return evs;
+  }
+  stampItem(thread, item, evs, phase) {
+    if (item?.type === "collabAgentToolCall" && item.tool !== "spawnAgent" && !this.parentOf(thread)) {
+      const receiverIds = Array.isArray(item.receiverThreadIds) ? item.receiverThreadIds.filter((id) => typeof id === "string") : [];
+      const parents = new Set(receiverIds.map((id) => this.parentOf(id)).filter(Boolean));
+      const actionEvents = evs.filter((event) => event.callId === item.id && ["tool_started", "tool_progress", "tool_ended"].includes(event.type));
+      const allKnown = receiverIds.length > 0 && receiverIds.every((id) => this.parentOf(id));
+      if (parents.size === 1 && allKnown) {
+        const parent = parents.values().next().value;
+        const prompt = str4(item.prompt) ?? this.collabDescription(item);
+        for (const event of actionEvents) {
+          event.parent = parent;
+          if (event.args && !event.args.prompt) event.args.prompt = prompt;
+        }
+      } else if (actionEvents.length) {
+        for (let i = evs.length - 1; i >= 0; i--) if (actionEvents.includes(evs[i])) evs.splice(i, 1);
+        const description = this.collabDescription(item);
+        if (actionEvents.some((event) => event.type === "tool_started")) evs.push(this.setCollabStatus(thread, item.id, description));
+        if (actionEvents.some((event) => event.type === "tool_ended")) {
+          evs.push(...this.clearCollabStatus(item.id));
+          if (actionEvents.some((event) => event.type === "tool_ended" && event.isError)) evs.push({ type: "notice", level: "warning", source: "host", text: `${description} failed.` });
+        }
+        for (const parent of parents) evs.push({ type: "tool_progress", callId: parent, name: "collabAgentToolCall", output: description });
+      }
+    }
+    if (item?.type === "collabAgentToolCall") {
+      if (phase === "completed" && typeof item.id === "string") evs.push(...this.clearCollabStatus(item.id));
+      const states = item.agentsStates && typeof item.agentsStates === "object" ? item.agentsStates : {};
+      for (const [threadId, state] of Object.entries(states)) {
+        if (!this.isChild(threadId)) continue;
+        if (this.isTerminalChildState(state?.status)) evs.push(...this.childCompleted(threadId, state.status, str4(state.message)));
+        else if (state?.status) this.childStates.delete(threadId);
+      }
+    }
+    return this.stamp(thread, evs);
+  }
+  collabDescription(item) {
+    const receiverIds = Array.isArray(item.receiverThreadIds) ? item.receiverThreadIds.filter((id) => typeof id === "string") : [];
+    const count = receiverIds.length;
+    const agents = count === 1 ? "agent" : count > 1 ? `${count} agents` : "agents";
+    switch (item.tool) {
+      case "wait":
+        return `Waiting for ${agents}`;
+      case "sendInput":
+      case "sendMessage":
+        return `Sending a message to ${agents}`;
+      case "closeAgent":
+        return `Closing ${agents}`;
+      case "resumeAgent":
+        return `Resuming ${agents}`;
+      case "interruptAgent":
+        return `Interrupting ${agents}`;
+      default:
+        return `${String(item.tool ?? "Agent")} ${agents}`;
+    }
+  }
+  childItemMap(thread) {
+    let items = this.childItems.get(thread);
+    if (!items) this.childItems.set(thread, items = new Map());
+    return items;
+  }
+  observeChildItem(thread, item, completed = false) {
+    if (!item || typeof item !== "object" || typeof item.id !== "string") return [];
+    const items = this.childItemMap(thread);
+    let state = items.get(item.id);
+    if (state?.phase === "completed") return [];
+    const out = [];
+    if (!state) {
+      state = { phase: "started", text: "", polledText: "", notificationOffset: 0, output: "" };
+      items.set(item.id, state);
+      out.push(...this.item(thread, "started", item));
+    }
+    const type = str4(item.type);
+    if (TEXT_ITEMS.has(type)) {
+      const text = type === "reasoning"
+        ? (Array.isArray(item.summary) ? item.summary.map(String).filter(Boolean).join("\n\n") : "") || (Array.isArray(item.content) ? item.content.map(String).filter(Boolean).join("\n\n") : "")
+        : str4(item.text) ?? "";
+      if (text.startsWith(state.text)) {
+        const delta = text.slice(state.text.length);
+        if (delta) this.delta(thread, item.id, type === "reasoning" ? "thinking" : "text", delta, out);
+        state.text = text;
+      }
+      state.polledText = text;
+    } else if (str4(item.status) === "inProgress" && typeof item.aggregatedOutput === "string") {
+      const output = item.aggregatedOutput;
+      if (output !== state.output) {
+        const tool = this.tools.get(item.id);
+        if (tool) {
+          tool.output = output;
+          out.push({ type: "tool_progress", callId: item.id, name: tool.name, output });
+        }
+        state.output = output;
+      }
+    }
+    if (completed) {
+      state.phase = "completed";
+      out.push(...this.item(thread, "completed", item));
+    }
+    return this.stamp(thread, out);
+  }
+  childDelta(thread, itemId, kind, delta) {
+    const items = this.childItemMap(thread);
+    let state = items.get(itemId);
+    if (!state) items.set(itemId, state = { phase: "started", text: "", polledText: "", notificationOffset: 0, output: "" });
+    const polled = state.polledText ?? "";
+    const start = state.notificationOffset ?? 0;
+    state.notificationOffset = start + delta.length;
+    if (polled.slice(start, start + delta.length) === delta) return [];
+    state.text = (state.text ?? "") + delta;
+    const out = [];
+    this.delta(thread, itemId, kind, delta, out);
+    return this.stamp(thread, out);
   }
   // ---------------------------------------------------------------- segments
   segment(thread, out) {
@@ -166649,11 +166961,14 @@ var CodexMapper = class {
     if (!item || typeof item !== "object" || typeof item.id !== "string") return out;
     const id = item.id;
     const type = str4(item.type) ?? "unknown";
+    if (type === "collabAgentToolCall" && item.tool === "spawnAgent") {
+      this.registerSpawn(thread, item);
+    }
     if (TEXT_ITEMS.has(type)) {
       const kind = type === "reasoning" ? "thinking" : "text";
       if (phase === "started") {
         this.blockIndex(thread, id, kind, out);
-        return this.stamp(thread, out);
+        return this.stampItem(thread, item, out, phase);
       }
       const s = this.segment(thread, out);
       const i = this.blockIndex(thread, id, kind, out);
@@ -166669,7 +166984,7 @@ var CodexMapper = class {
         out.push({ type: "assistant_block_end", index: i, kind, text });
         s.content[i] = kind === "thinking" ? { type: "thinking", text } : { type: "text", text };
       }
-      return this.stamp(thread, out);
+      return this.stampItem(thread, item, out, phase);
     }
     switch (type) {
       case "userMessage": {
@@ -166686,7 +167001,7 @@ var CodexMapper = class {
           ...this.opts.history ? { source: this.isChild(thread) ? "extension" : "composer" } : {},
           ...clientId ? { clientId } : {}
         });
-        return this.stamp(thread, out);
+        return this.stampItem(thread, item, out, phase);
       }
       case "contextCompaction":
         this.closeSegment(thread, out);
@@ -166694,7 +167009,7 @@ var CodexMapper = class {
           if (phase === "completed") out.push({ type: "notice", level: "info", source: "compaction", text: "Compacted the conversation." });
         } else if (phase === "started") out.push({ type: "compaction", phase: "start", reason: "auto" });
         else out.push({ type: "compaction", phase: "end", outcome: "done" });
-        return this.stamp(thread, out);
+        return this.stampItem(thread, item, out, phase);
       case "enteredReviewMode":
       case "exitedReviewMode":
         if (phase === "completed") {
@@ -166704,10 +167019,15 @@ var CodexMapper = class {
             out.push({ type: "assistant_start" }, { type: "assistant_block_end", index: 0, kind: "text", text: item.review }, { type: "assistant_end", content: [{ type: "text", text: item.review }] });
           }
         }
-        return this.stamp(thread, out);
+        return this.stampItem(thread, item, out, phase);
       case "hookPrompt":
-      case "subAgentActivity":
         return out;
+      case "subAgentActivity":
+        if (phase === "completed" && (item.kind === "completed" || item.kind === "interrupted")) {
+          const status = item.kind === "interrupted" ? "interrupted" : "completed";
+          out.push(...this.childCompleted(str4(item.agentThreadId) ?? "", status));
+        }
+        return this.stampItem(thread, item, out, phase);
     }
     if (NON_TOOLS.has(type)) return out;
     this.closeSegment(thread, out, "toolUse");
@@ -166716,15 +167036,28 @@ var CodexMapper = class {
     if (phase === "started") {
       if (!open) this.tools.set(id, { thread, name: type, args: args2, output: "", startedAt: Date.now() });
       out.push({ type: "tool_started", callId: id, name: type, args: args2 });
-      return this.stamp(thread, out);
-    }
-    if (type === "collabAgentToolCall" && item.tool === "spawnAgent") {
-      for (const t of item.receiverThreadIds ?? []) if (typeof t === "string") this.childParents.set(t, id);
+      return this.stampItem(thread, item, out, phase);
     }
     if (str4(item.status) === "inProgress") {
       if (!open) this.tools.set(id, { thread, name: type, args: args2, output: str4(item.aggregatedOutput) ?? "", startedAt: Date.now() });
       out.push({ type: "tool_started", callId: id, name: type, args: args2 });
-      return this.stamp(thread, out);
+      return this.stampItem(thread, item, out, phase);
+    }
+    if (type === "collabAgentToolCall" && item.tool === "spawnAgent") {
+      const spawn = this.spawnCalls.get(id);
+      if (spawn) {
+        spawn.item = item;
+        spawn.completed = true;
+        if (!this.spawnDone(id)) {
+          if (!open) {
+            this.tools.set(id, { thread, name: type, args: args2, output: "", startedAt: Date.now() });
+            out.push({ type: "tool_started", callId: id, name: type, args: args2 });
+          }
+          return this.stampItem(thread, item, out, phase);
+        }
+        out.push(...this.finishSpawn(id));
+        return this.stampItem(thread, item, out, phase);
+      }
     }
     this.tools.delete(id);
     const r2 = toolResult(item, open?.output ?? "", this.opts.readImage);
@@ -166742,22 +167075,37 @@ var CodexMapper = class {
       result: item,
       ...durationMs !== void 0 ? { durationMs } : {}
     });
-    return this.stamp(thread, out);
+    return this.stampItem(thread, item, out, phase);
   }
   /** A turn of `thread` ended: close its segment and any tool it left open. */
   turnCompleted(thread, turn) {
     const out = [];
     const status = str4(turn?.status);
     const error = str4(turn?.error?.message);
+    const turnId = str4(turn?.id);
+    const completedKey = turnId ? `${thread}:${turnId}` : null;
+    if (this.isChild(thread) && completedKey && this.childTurnsCompleted.has(completedKey)) return out;
+    if (this.isChild(thread) && completedKey) this.childTurnsCompleted.add(completedKey);
     const stop = status === "interrupted" ? "aborted" : status === "failed" ? "error" : "stop";
+    out.push(...this.clearCollabStatuses(thread === this.mainThread ? void 0 : thread));
     this.closeSegment(thread, out, stop, stop === "error" ? error ?? "The turn failed" : void 0);
+    out.push(...this.closeCollabActions(thread, turn));
+    out.push(...this.settlePendingSpawns(thread, turn));
     for (const [id, t] of [...this.tools]) {
       if (t.thread !== thread) continue;
+      const spawn = this.spawnCalls.get(id);
+      if (spawn && !this.spawnDone(id)) continue;
+      if (spawn?.completed) {
+        out.push(...this.finishSpawn(id));
+        continue;
+      }
       this.tools.delete(id);
+      this.spawnCalls.delete(id);
       const note = status === "interrupted" ? "Interrupted." : "Codex did not report a result.";
       out.push({ type: "tool_ended", callId: id, name: t.name, args: t.args, isError: true, output: t.output + (t.output ? "\n" : "") + note });
     }
-    return this.stamp(thread, out);
+    const parentEvents = this.isChild(thread) ? this.childCompleted(thread, status === "failed" ? "errored" : status === "interrupted" ? "interrupted" : "completed", error) : [];
+    return [...this.stamp(thread, out), ...parentEvents];
   }
   // ---------------------------------------------------------------- live notifications
   /** An item-level notification → events. Run, session and ask notifications are the adapter's. */
@@ -166767,15 +167115,17 @@ var CodexMapper = class {
     const out = [];
     switch (method) {
       case "item/started":
-        return this.item(thread, "started", p.item);
+        return this.isChild(thread) ? this.observeChildItem(thread, p.item, false) : this.item(thread, "started", p.item);
       case "item/completed":
-        return this.item(thread, "completed", p.item);
+        return this.isChild(thread) ? this.observeChildItem(thread, p.item, true) : this.item(thread, "completed", p.item);
       case "item/agentMessage/delta":
+        if (this.isChild(thread)) return this.childDelta(thread, String(p.itemId), "text", str4(p.delta) ?? "");
         this.delta(thread, String(p.itemId), "text", str4(p.delta) ?? "", out);
         return this.stamp(thread, out);
       case "item/plan/delta": {
         const id = String(p.itemId);
         this.planText.set(id, (this.planText.get(id) ?? "") + (str4(p.delta) ?? ""));
+        if (this.isChild(thread)) return this.childDelta(thread, id, "text", str4(p.delta) ?? "");
         this.delta(thread, id, "text", str4(p.delta) ?? "", out);
         return this.stamp(thread, out);
       }
@@ -166789,9 +167139,11 @@ var CodexMapper = class {
         return this.stamp(thread, out);
       }
       case "item/reasoning/summaryTextDelta":
+        if (this.isChild(thread)) return this.childDelta(thread, String(p.itemId), "thinking", str4(p.delta) ?? "");
         this.delta(thread, String(p.itemId), "thinking", str4(p.delta) ?? "", out);
         return this.stamp(thread, out);
       case "item/reasoning/textDelta": {
+        if (this.isChild(thread)) return this.childDelta(thread, String(p.itemId), "thinking", str4(p.delta) ?? "");
         const s = this.segments.get(thread);
         if (s?.parts.has(String(p.itemId))) return out;
         this.delta(thread, String(p.itemId), "thinking", str4(p.delta) ?? "", out);
@@ -166831,9 +167183,14 @@ ${p.message}` : p.message;
       case "thread/tokenUsage/updated": {
         const u = p.tokenUsage;
         if (!u?.total) return out;
+        const previous = this.usage.get(thread);
         this.usage.set(thread, u);
         if (u.last) this.pendingUsage.set(thread, addUsage2(this.pendingUsage.get(thread), usageOf3(u.last)));
-        return out;
+        const total = usageOf3(u.total);
+        const previousTotal = previous?.total ? usageOf3(previous.total) : null;
+        const usage = previousTotal ? subtractUsage3(total, previousTotal) : usageOf3(u.last ?? u.total);
+        if (hasUsage3(usage)) out.push({ type: "codex_usage", threadId: thread, turnId: str4(p.turnId), usage });
+        return this.stamp(thread, out);
       }
     }
     return out;
@@ -167251,6 +167608,12 @@ var CodexAdapter = class {
   noticedOnce = /* @__PURE__ */ new Set();
   /** MCP startup of this app-server: each server's state, the failures not yet shown. */
   mcp = { states: /* @__PURE__ */ new Map(), failed: [], timer: null };
+  /** One bounded item poll per active child thread when app-server push is absent. */
+  childPulls = /* @__PURE__ */ new Map();
+  childPullTimer = null;
+  childPullBusy = 0;
+  childPullGeneration = 0;
+  childPullDisabled = false;
   stderrNoticeTurn = null;
   constructor(opts) {
     this.opts = opts;
@@ -167264,6 +167627,105 @@ var CodexAdapter = class {
   }
   emitAll(evs) {
     for (const e of evs) this.emit(e);
+  }
+  childPullActive(state) {
+    return !state.stopped && state.generation === this.childPullGeneration && this.childPulls.get(state.threadId) === state && this.proc === state.proc && this.thread === state.rootThread && this.mapper.isChild(state.threadId);
+  }
+  startChildPull(threadId) {
+    if (this.childPullDisabled || !this.proc || !this.mapper.isChild(threadId) || this.mapper.isTerminalChildState(this.mapper.childStates.get(threadId)?.status) || this.childPulls.has(threadId)) return;
+    const state = { threadId, proc: this.proc, rootThread: this.thread, generation: this.childPullGeneration, inFlight: false, turnId: null, turn: null, lastPushAt: 0, lastPolledAt: 0, stopped: false, logged: false };
+    this.childPulls.set(threadId, state);
+    if (!this.childPullTimer) {
+      this.childPullTimer = setInterval(() => this.pumpChildPulls(), 1e3);
+      this.childPullTimer.unref?.();
+    }
+  }
+  pumpChildPulls() {
+    const now = Date.now();
+    const candidates = [...this.childPulls.values()].filter((s) => this.childPullActive(s) && !s.inFlight && now - s.lastPolledAt >= 2e3 && now - s.lastPushAt >= 2e3).sort((a, b) => a.lastPolledAt - b.lastPolledAt);
+    for (const state of candidates) {
+      if (this.childPullBusy >= 2) break;
+      void this.pollChild(state);
+    }
+  }
+  stopChildPull(threadId) {
+    const state = this.childPulls.get(threadId);
+    if (!state) return;
+    state.stopped = true;
+    this.childPulls.delete(threadId);
+    if (!this.childPulls.size && this.childPullTimer) {
+      clearInterval(this.childPullTimer);
+      this.childPullTimer = null;
+    }
+  }
+  stopChildPolling() {
+    this.childPullGeneration++;
+    for (const threadId of [...this.childPulls.keys()]) this.stopChildPull(threadId);
+  }
+  async pollChild(state) {
+    if (!this.childPullActive(state) || state.inFlight || this.childPullBusy >= 2) return;
+    state.inFlight = true;
+    state.lastPolledAt = Date.now();
+    this.childPullBusy++;
+    try {
+      const turnsPage = await state.proc.request("thread/turns/list", { threadId: state.threadId, limit: 1, sortDirection: "desc", itemsView: "full" }, 5e3);
+      if (!this.childPullActive(state)) return;
+      const turn = Array.isArray(turnsPage?.data) ? turnsPage.data[0] : null;
+      const turnId = str6(turn?.id);
+      if (!turn || !turnId) return;
+      if (state.turnId && state.turnId !== turnId) {
+        if (state.turn?.status === "inProgress") this.emitAll(this.mapper.turnCompleted(state.threadId, { ...state.turn, status: "completed" }));
+        state.cursor = null;
+      }
+      state.turnId = turnId;
+      state.turn = turn;
+      const turnStatus = str6(turn.status);
+      const terminal = turnStatus !== void 0 && turnStatus !== "inProgress";
+      const items = Array.isArray(turn.items) ? turn.items : [];
+      for (const [index, item] of items.entries()) {
+        if (!this.childPullActive(state)) return;
+        if (!item || typeof item.id !== "string") continue;
+        const itemStatus = str6(item.status);
+        const completed = itemStatus !== void 0 ? itemStatus !== "inProgress" : terminal || index < items.length - 1;
+        this.emitAll(this.mapper.observeChildItem(state.threadId, item, completed));
+      }
+      if (terminal && this.childPullActive(state)) {
+        this.stopChildPull(state.threadId);
+        this.emitAll(this.mapper.turnCompleted(state.threadId, turn));
+      }
+    } catch (e) {
+      if (!state.logged && this.childPullActive(state)) {
+        state.logged = true;
+        this.host?.log(`subagent updates ${state.threadId}: ${errText2(e)}`);
+      }
+    } finally {
+      state.inFlight = false;
+      this.childPullBusy = Math.max(0, this.childPullBusy - 1);
+    }
+  }
+  onCollabItem(method, item) {
+    if (!item || typeof item !== "object") return;
+    if (item.type === "collabAgentToolCall") {
+      const receiverIds = Array.isArray(item.receiverThreadIds) ? item.receiverThreadIds.filter((id) => typeof id === "string") : [];
+      const states = item.agentsStates && typeof item.agentsStates === "object" ? item.agentsStates : {};
+      for (const [threadId, state] of Object.entries(states)) {
+        if (this.mapper.isChild(threadId) && this.mapper.isTerminalChildState(state?.status)) this.stopChildPull(threadId);
+      }
+      if (item.tool === "closeAgent" && method === "item/completed" && item.status === "completed") {
+        for (const threadId of receiverIds) {
+          this.stopChildPull(threadId);
+          if (!this.mapper.isTerminalChildState(this.mapper.childStates.get(threadId)?.status)) this.emitAll(this.mapper.closeChild(threadId));
+        }
+        return;
+      }
+      if (["spawnAgent", "sendInput", "sendMessage", "wait", "resumeAgent", "interruptAgent"].includes(item.tool)) {
+        for (const threadId of receiverIds) this.startChildPull(threadId);
+      }
+      return;
+    }
+    if (item.type === "subAgentActivity" && (item.kind === "completed" || item.kind === "interrupted") && typeof item.agentThreadId === "string") {
+      this.stopChildPull(item.agentThreadId);
+    }
   }
   require() {
     if (!this.proc || this.proc.exited) throw new AgentError("Codex is not running. Use /reload to restart it.");
@@ -167284,6 +167746,7 @@ var CodexAdapter = class {
   async start(session, host) {
     this.host = host;
     this.resetRun();
+    this.childPullDisabled = false;
     this.asks.clear();
     const args2 = ["-c", "notify=[]", ...this.opts.args, "app-server"];
     host.log(`spawn ${this.opts.command} ${args2.join(" ")}`);
@@ -167369,9 +167832,10 @@ var CodexAdapter = class {
   applyThread(r2, resumed) {
     const t = r2?.thread ?? {};
     const old = this.thread;
-    this.thread = str6(t.id) ?? null;
+    const next = str6(t.id) ?? null;
+    this.mapper.reset(next, (events) => this.emitAll(events));
+    this.thread = next;
     if (old && old !== this.thread) this.turnOverrides = {};
-    this.mapper.reset(this.thread);
     this.fresh = !resumed;
     this.threadFile = str6(t.path) ?? null;
     this.emit({ type: "session", id: this.thread, file: resumed ? this.threadFile ?? this.thread : null, name: str6(t.name) || null });
@@ -167463,6 +167927,7 @@ var CodexAdapter = class {
   }
   async dispose() {
     const p = this.proc;
+    this.stopChildPolling();
     this.stopWatchdog();
     if (this.mcp.timer) clearTimeout(this.mcp.timer);
     if (!p) return;
@@ -167471,9 +167936,13 @@ var CodexAdapter = class {
     await p.stop();
   }
   kill() {
+    this.resetRun();
+    this.childPullDisabled = true;
     this.proc?.killNow();
   }
   resetRun() {
+    this.stopChildPolling();
+    this.mapper.reset(this.thread, (events) => this.emitAll(events));
     this.runOpen = false;
     this.activeTurn = null;
     this.turnStarting = null;
@@ -167492,7 +167961,10 @@ var CodexAdapter = class {
   }
   onNotification(method, p) {
     const mine = this.ownThread(p);
-    const known = mine || this.mapper.isChild(str6(p.threadId));
+    const threadId = str6(p.threadId);
+    const known = mine || this.mapper.isChild(threadId);
+    const childPull = threadId ? this.childPulls.get(threadId) : null;
+    if (childPull) childPull.lastPushAt = Date.now();
     if (known && !method.startsWith("account/") && method !== "mcpServer/startupStatus/updated") {
       this.lastActivity = Date.now();
       this.emit({ type: "heartbeat" });
@@ -167503,7 +167975,10 @@ var CodexAdapter = class {
         return;
       case "turn/completed":
         if (mine) this.onTurnCompleted(p.turn ?? {});
-        else if (known) this.emitAll(this.mapper.turnCompleted(String(p.threadId), p.turn ?? {}));
+        else if (known) {
+          this.stopChildPull(str6(p.threadId));
+          this.emitAll(this.mapper.turnCompleted(String(p.threadId), p.turn ?? {}));
+        }
         return;
       case "thread/status/changed":
         if (mine && p.status?.type === "idle" && (this.activeTurn || this.runOpen)) this.idleSeenAt = Date.now();
@@ -167532,7 +168007,7 @@ var CodexAdapter = class {
         return;
       case "thread/tokenUsage/updated":
         if (!known) return;
-        this.mapper.notification(method, p);
+        this.emitAll(this.mapper.notification(method, p));
         if (mine) {
           this.emitModel();
           this.emit({ type: "turn_end" });
@@ -167599,6 +168074,7 @@ var CodexAdapter = class {
       return;
     }
     this.emitAll(this.mapper.notification(method, p));
+    if (method === "item/started" || method === "item/completed") this.onCollabItem(method, item);
   }
   /** Failures of one start become one notice: shown once no server is still starting (or 5 s after the last failure). */
   onMcpStatus(p) {
@@ -167656,8 +168132,8 @@ var CodexAdapter = class {
     }
     if (!this.runOpen) {
       this.runOpen = true;
-      this.emit({ type: "run_started" });
-    }
+      this.emit({ type: "run_started", threadId: this.thread, turnId: id });
+    } else this.emit({ type: "run_turn_started", threadId: this.thread, turnId: id });
     if (this.interruptPending && id) {
       this.interruptPending = false;
       this.interrupt(id);
@@ -167666,7 +168142,13 @@ var CodexAdapter = class {
   onTurnCompleted(turn) {
     const id = str6(turn.id) ?? null;
     const status = str6(turn.status);
+    this.stopChildPolling();
     if (this.compacting && (id === this.compacting.turn || !this.activeTurn && !this.runOpen)) {
+      this.emitAll(this.mapper.clearCollabStatuses());
+      if (this.thread) {
+        this.emitAll(this.mapper.closeCollabActions(this.thread, turn));
+        this.emitAll(this.mapper.settlePendingSpawns(this.thread, turn));
+      }
       const c = this.compacting;
       this.compacting = null;
       if (status === "failed") {

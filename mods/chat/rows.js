@@ -32,6 +32,7 @@ export function childrenOf(items) {
 // A work group's open state when the person hasn't chosen: open while it
 // failed or was declined (the cards say what), else closed.
 export function defaultOpen(r) {
+  if (r.agentPhase) return true;
   return r.items.some((x) => x.status === "error" || x.status === "declined");
 }
 
@@ -62,9 +63,19 @@ export function cardLive(card, children) {
 
 const finiteTs = (ts) => typeof ts === "number" && Number.isFinite(ts) ? ts : null;
 
-// Merge the host's primary stream and the controller's dispatch-ordered
-// Delegation Runs. Same-time primary items stay ahead, even when their
-// timestamps recur later in the host stream.
+// The newest tool activity in an agent subtree, even after that tool settled.
+export function latestAgentTool(card, children) {
+  let latest = null;
+  for (const kid of children?.get(card.id) ?? []) {
+    if (kid.kind !== "tool") continue;
+    latest = kid.detail?.type === "agent" ? latestAgentTool(kid, children) ?? kid : kid;
+  }
+  return latest;
+}
+
+// Merge the host's primary stream and the controller's dispatch-ordered runs.
+// Same-time primary items stay ahead, even when their timestamps recur later
+// in the host stream.
 function orderedEvents(items, runs) {
   const primary = items.filter((it) => !it.parent);
   const lastAt = new Map();
@@ -115,6 +126,7 @@ export function buildRows(items, state, runs = []) {
   const rows = [];
   rows.children = childrenOf(items);
   let group = null;
+  let agentPhase = null;
   const notified = new Set();
   let run = null;
   const pushPrimary = (row) => {
@@ -129,6 +141,11 @@ export function buildRows(items, state, runs = []) {
     if (group.length === 1) pushPrimary({ id: group[0].id, kind: "item", item: group[0] });
     else pushPrimary({ id: `g-${group[0].id}`, kind: "group", items: group });
     group = null;
+  };
+  const flushAgentPhase = () => {
+    if (!agentPhase?.length) return;
+    pushPrimary({ id: `ap-${agentPhase[0].id}`, kind: "group", items: agentPhase, agentPhase: true });
+    agentPhase = null;
   };
   // Runs: from one user message to the next. The footer stays with the last
   // primary row even when a delegation card follows it in timestamp order.
@@ -149,19 +166,31 @@ export function buildRows(items, state, runs = []) {
     }
   };
   const events = runs.length ? orderedEvents(items, runs) : items;
+  const working = state.phase === "working" || state.phase === "compacting";
   for (const event of events) {
     if (runs.length && event.kind === "delegation") {
       flush();
+      flushAgentPhase();
       rows.push({ id: event.run.id, kind: "delegation", run: event.run });
       continue;
     }
     const it = runs.length ? event.item : event;
+    if (it.parent) continue; // nested under its agent card
     if (it.kind === "user") {
       flush();
+      flushAgentPhase();
       endRun(true);
       run = { assistants: [], lastRow: null, lastRowIndex: -1 };
     }
-    if (it.parent) continue; // nested under its agent card
+    const agent = it.kind === "tool" && it.detail?.type === "agent";
+    const liveAgent = agent && working && (it.status === "running" || it.status === "pending");
+    const settledAgent = agent && (it.status === "error" || it.status === "declined");
+    if (liveAgent || settledAgent) {
+      flush();
+      (agentPhase ??= []).push(it);
+      continue;
+    }
+    flushAgentPhase();
     // An extension's notify that repeats an earlier one word for word (a startup
     // warning again after a resume): the first one says it.
     if (it.kind === "notice" && it.source === "notify") {
@@ -179,7 +208,7 @@ export function buildRows(items, state, runs = []) {
     pushPrimary({ id: it.id, kind: "item", item: it });
   }
   flush();
-  const working = state.phase === "working" || state.phase === "compacting";
+  flushAgentPhase();
   endRun(!working);
   if (working || state.dialog) rows.push({ id: "activity", kind: "activity" });
   return rows;
