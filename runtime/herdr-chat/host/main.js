@@ -159498,6 +159498,7 @@ function builtins(ctx) {
   };
   out.push(B("model", "Choose the model", "client", "[provider/id]"));
   if (caps.thinkingLevels.length) out.push(B("thinking", "Choose the thinking level (effort)", "client", "[level]"));
+  if ((caps.serviceTiers?.length ?? 0) > 1) out.push(B("fast", "Choose the service tier (speed)", "client", "[tier]"));
   if (caps.compact) out.push(B("compact", "Compact the conversation", "host", caps.compactInstructions ? "[instructions]" : void 0));
   out.push(B("new", "Start a new session", "host"));
   out.push(B("clear", "Start a new session (alias of /new)", "host"));
@@ -159520,7 +159521,7 @@ function builtins(ctx) {
   }
   return out;
 }
-var ALL_BUILTIN_NAMES = /* @__PURE__ */ new Set(["model", "thinking", "compact", "new", "clear", "name", "resume", "reload", "copy", "transcript", "tui", "login", "settings", "scoped-models", "fork"]);
+var ALL_BUILTIN_NAMES = /* @__PURE__ */ new Set(["model", "thinking", "fast", "compact", "new", "clear", "name", "resume", "reload", "copy", "transcript", "tui", "login", "settings", "scoped-models", "fork"]);
 function mergeCommands(builtin, agentCommands) {
   const out = [...builtin];
   if (!Array.isArray(agentCommands)) return out;
@@ -161158,6 +161159,7 @@ var Chat = class {
       agentVersion: null,
       model: null,
       thinking: null,
+      serviceTier: null,
       plan: null,
       usage: null,
       queue: { steering: [], followUp: [] },
@@ -161647,6 +161649,9 @@ Send a message or use /reload to restart ${this.agent} on this session.`);
         return;
       case "thinking":
         this.set({ thinking: ev.level });
+        return;
+      case "service_tier":
+        this.set({ serviceTier: ev.serviceTier });
         return;
       case "permission_mode":
         this.set({ permissionMode: ev.mode });
@@ -162552,6 +162557,11 @@ Send a message or use /reload to restart ${this.agent} on this session.`);
         if (m) [provider, modelId] = [m[1], m[2]];
         if (!provider || !modelId) throw new Error("set_model needs `provider` and `modelId`");
         await this.setModel(provider, modelId);
+        return {};
+      }
+      case "set_service_tier": {
+        if (!(a.tier === null || typeof a.tier === "string" && a.tier.trim())) throw new Error("set_service_tier needs `tier`: a tier id, `default`, or null");
+        await this.requireAgent().setServiceTier(a.tier);
         return {};
       }
       case "set_thinking":
@@ -167209,7 +167219,7 @@ var CodexAdapter = class {
   threadFile = null;
   /** The thread has no turn yet: no rollout on disk, nothing to resume or list. */
   fresh = true;
-  settings = { model: null, modelProvider: "openai", effort: null, summary: null, approvalPolicy: null, approvalsReviewer: "user", sandboxPolicy: null, collaborationMode: "default" };
+  settings = { model: null, modelProvider: "openai", effort: null, serviceTier: null, summary: null, approvalPolicy: null, approvalsReviewer: "user", sandboxPolicy: null, collaborationMode: "default" };
   /** Last-seen sandbox policy objects by type, so switching presets keeps the user's roots and network setting. */
   sandboxSeen = /* @__PURE__ */ new Map();
   /** Overrides for the next turn/start, when thread/settings/update isn't available. */
@@ -167359,6 +167369,7 @@ var CodexAdapter = class {
     const t = r2?.thread ?? {};
     const old = this.thread;
     this.thread = str6(t.id) ?? null;
+    if (old && old !== this.thread) this.turnOverrides = {};
     this.mapper.reset(this.thread);
     this.fresh = !resumed;
     this.threadFile = str6(t.path) ?? null;
@@ -167369,6 +167380,7 @@ var CodexAdapter = class {
       model: str6(r2.model) ?? str6(t.model) ?? null,
       modelProvider: str6(r2.modelProvider) ?? str6(t.modelProvider) ?? "openai",
       effort: str6(r2.reasoningEffort) ?? str6(t.reasoningEffort) ?? null,
+      serviceTier: this.normalizeServiceTier(r2.serviceTier !== void 0 ? r2.serviceTier : t.serviceTier),
       approvalPolicy: r2.approvalPolicy ?? null,
       approvalsReviewer: str6(r2.approvalsReviewer) ?? "user",
       sandboxPolicy: r2.sandbox && typeof r2.sandbox === "object" ? r2.sandbox : null,
@@ -167378,6 +167390,7 @@ var CodexAdapter = class {
   applySettings(patch) {
     const s = this.settings = { ...this.settings, ...Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== void 0)) };
     if (s.sandboxPolicy?.type) this.sandboxSeen.set(s.sandboxPolicy.type, s.sandboxPolicy);
+    if (s.serviceTier !== void 0) this.emit({ type: "service_tier", serviceTier: this.normalizeServiceTier(s.serviceTier) });
     this.emitModel();
     const mode = presetOf(s);
     if (mode) {
@@ -167390,6 +167403,34 @@ var CodexAdapter = class {
   }
   modelInfo(id) {
     return id ? this.models.find((m) => m.id === id || m.model === id) : void 0;
+  }
+  normalizeServiceTier(tier) {
+    if (tier == null) return null;
+    const id = str6(tier);
+    return !id || id.toLowerCase() === "default" ? null : id;
+  }
+  serviceTierOptions(model, activeTier = this.settings.serviceTier) {
+    const tiers = [{ id: "default", label: "Standard", description: "Use the standard service tier." }];
+    const ids = new Set(["default"]);
+    const add = (id, label, description) => {
+      const value = str6(id);
+      if (!value || value.toLowerCase() === "default" || ids.has(value)) return;
+      ids.add(value);
+      tiers.push({ id: value, label: str6(label) ?? `${value[0].toUpperCase()}${value.slice(1)}`, description: str6(description) ?? "" });
+    };
+    if (Array.isArray(model?.serviceTiers)) {
+      for (const tier of model.serviceTiers) if (tier && typeof tier === "object") add(tier.id, tier.name, tier.description);
+    }
+    if (Array.isArray(model?.additionalSpeedTiers)) {
+      for (const id of model.additionalSpeedTiers) add(id, void 0, "");
+    }
+    add(model?.defaultServiceTier, void 0, "");
+    add(activeTier, void 0, "");
+    return tiers;
+  }
+  serviceTierSupported(model, tier) {
+    const id = this.normalizeServiceTier(tier);
+    return id === null || this.serviceTierOptions(model, null).some((option) => option.id === id);
   }
   emitModel() {
     const id = this.settings.model;
@@ -167406,11 +167447,12 @@ var CodexAdapter = class {
       input: Array.isArray(m?.inputModalities) ? m.inputModalities.map(String) : ["text", "image"]
     };
     const effort = this.settings.effort ?? str6(m?.defaultReasoningEffort) ?? null;
-    const key = JSON.stringify([info, efforts, effort]);
+    const serviceTiers = this.serviceTierOptions(m, this.settings.serviceTier);
+    const key = JSON.stringify([info, efforts, effort, serviceTiers]);
     if (key === this.emittedModel) return;
     this.emittedModel = key;
     this.emit({ type: "model", model: info });
-    this.emit({ type: "capabilities", capabilities: { thinkingLevels: efforts.length ? efforts : effort ? [effort] : [], images: info.input.includes("image") } });
+    this.emit({ type: "capabilities", capabilities: { thinkingLevels: efforts.length ? efforts : effort ? [effort] : [], images: info.input.includes("image"), serviceTiers } });
     if (effort) this.emit({ type: "thinking", level: effort });
   }
   watchRun() {
@@ -167477,6 +167519,7 @@ var CodexAdapter = class {
             model: str6(s.model),
             modelProvider: str6(s.modelProvider),
             effort: str6(s.effort) ?? void 0,
+            serviceTier: s.serviceTier === void 0 ? void 0 : this.normalizeServiceTier(s.serviceTier),
             summary: s.summary ?? null,
             approvalPolicy: s.approvalPolicy,
             approvalsReviewer: str6(s.approvalsReviewer),
@@ -167988,13 +168031,15 @@ var CodexAdapter = class {
   async sendTurn(m, images, id) {
     const proc = this.require();
     const threadId = this.requireThread();
-    const params = { threadId, input: this.buildInput(m, images), clientUserMessageId: id, ...this.turnOverrides };
-    if (!this.settings.summary) params.summary = "auto";
-    const p = proc.request("turn/start", params, 6e4);
-    this.turnStarting = p;
+    const overrides = this.turnOverrides;
+    this.turnOverrides = {};
+    let p;
     try {
+      const params = { threadId, input: this.buildInput(m, images), clientUserMessageId: id, ...overrides };
+      if (!this.settings.summary) params.summary = "auto";
+      p = proc.request("turn/start", params, 6e4);
+      this.turnStarting = p;
       const r2 = await p;
-      this.turnOverrides = {};
       const id2 = str6(r2?.turn?.id) ?? null;
       if (id2 && !this.activeTurn) {
         this.activeTurn = id2;
@@ -168004,6 +168049,9 @@ var CodexAdapter = class {
         }
       }
       return id2;
+    } catch (e) {
+      if (this.thread === threadId) this.turnOverrides = { ...overrides, ...this.turnOverrides };
+      throw e;
     } finally {
       if (this.turnStarting === p) this.turnStarting = null;
     }
@@ -168262,10 +168310,12 @@ var CodexAdapter = class {
     if (this.models.length && !m) throw new Error(`Codex has no model "${id}"`);
     const efforts = Array.isArray(m?.supportedReasoningEfforts) ? m.supportedReasoningEfforts.map((e) => String(e.reasoningEffort)) : [];
     const effort = this.settings.effort && (!efforts.length || efforts.includes(this.settings.effort)) ? this.settings.effort : str6(m?.defaultReasoningEffort) ?? null;
-    const patch = { model: id, ...effort ? { effort } : {} };
+    const serviceTier = id === this.settings.model || this.serviceTierSupported(m, this.settings.serviceTier) ? this.settings.serviceTier : this.normalizeServiceTier(m?.defaultServiceTier ?? null);
+    const tierPatch = serviceTier !== this.settings.serviceTier ? { serviceTier } : {};
+    const patch = { model: id, ...effort ? { effort } : {}, ...tierPatch };
     if (this.settings.collaborationMode === "plan") patch.collaborationMode = this.collaboration("plan", id, effort);
     await this.updateSettings(patch, patch);
-    this.applySettings({ model: id, effort });
+    this.applySettings({ model: id, effort, ...tierPatch });
   }
   async setThinking(level) {
     const m = this.modelInfo(this.settings.model);
@@ -168275,6 +168325,18 @@ var CodexAdapter = class {
     if (this.settings.collaborationMode === "plan") patch.collaborationMode = this.collaboration("plan", this.settings.model, level);
     await this.updateSettings(patch, patch);
     this.applySettings({ effort: level });
+  }
+  async setServiceTier(tier) {
+    if (!(tier === null || typeof tier === "string")) throw new Error("set_service_tier needs a tier id, `default`, or null");
+    const serviceTier = this.normalizeServiceTier(tier);
+    const model = this.modelInfo(this.settings.model);
+    if (!this.serviceTierSupported(model, serviceTier) && serviceTier !== this.normalizeServiceTier(this.settings.serviceTier)) {
+      const supported = this.serviceTierOptions(model, null).map((option) => option.id).join(", ");
+      throw new Error(`${model?.displayName ?? this.settings.model ?? "Codex"} supports ${supported}`);
+    }
+    const patch = { serviceTier };
+    await this.updateSettings(patch, patch);
+    this.applySettings(patch);
   }
   collaboration(mode, model, effort) {
     return { mode, settings: { model: model ?? "", reasoning_effort: effort, developer_instructions: null } };
@@ -168307,10 +168369,13 @@ var CodexAdapter = class {
     }
     await done;
   }
-  async newSession() {
+  async newSession(options = {}) {
     const proc = this.require();
     this.resetRun();
-    const r2 = await proc.request("thread/start", { cwd: this.opts.cwd, config: THREAD_CONFIG }, 6e4);
+    const params = { cwd: this.opts.cwd, config: THREAD_CONFIG };
+    if (Object.hasOwn(options, "model")) params.model = options.model;
+    if (Object.hasOwn(options, "serviceTier")) params.serviceTier = options.serviceTier;
+    const r2 = await proc.request("thread/start", params, 6e4);
     this.applyThread(r2, false);
   }
   async switchSession(path) {
@@ -168355,9 +168420,9 @@ var CodexAdapter = class {
     const turns = await this.promptTurns();
     const i = turns.findIndex((t) => t.id === point);
     if (i < 0) throw new Error("That message isn't in this session any more");
-    const { model, effort } = this.settings;
+    const { model, effort, serviceTier } = this.settings;
     this.resetRun();
-    if (i === 0) await this.newSession();
+    if (i === 0) await this.newSession({ ...model ? { model } : {}, serviceTier });
     else {
       const r2 = await this.require().request("thread/fork", {
         threadId: this.requireThread(),
@@ -168365,6 +168430,7 @@ var CodexAdapter = class {
         excludeTurns: true,
         cwd: this.opts.cwd,
         config: THREAD_CONFIG,
+        serviceTier,
         ...model ? { model } : {}
       }, 6e4);
       this.applyThread(r2, true);
