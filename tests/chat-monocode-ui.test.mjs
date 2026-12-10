@@ -192,6 +192,14 @@ test("search and file tools read as capsules with a clickable path", () => {
   assert.ok(allNodes(read).find((node) => node._id === "path-r")?.onClick, "the path capsule still opens the editor");
 });
 
+test("a file title that already carries a line range does not repeat the line suffix", () => {
+  const item = toolItem("r2", { type: "read", path: "/repo/src/a.js", offset: 12 }, { title: "Read /repo/src/a.js:12-40" });
+  const text = allText(cards.row({ id: item.id, kind: "item", item }, context()));
+
+  assert.match(text, /:12-40/, "the title's own range still shows");
+  assert.doesNotMatch(text, /a\.js:12\b/, "the capsule does not append a second line number");
+});
+
 // ── agent card ──────────────────────────────────────────────────────────────
 
 test("an agent card removes the nested frames and separates its steps from its conclusion", () => {
@@ -216,6 +224,29 @@ test("an agent card removes the nested frames and separates its steps from its c
   const wrapper = allNodes(el).find((node) => node._children?.some((child) => child?._id === `agent-${agent.id}`));
   assert.deepEqual(wrapper._props.rounded, [8], "the agent card is one light surface, not a thick nested frame");
   assert.equal(steps._props.border_t_1, undefined, "the step flow is not a second bordered block");
+});
+
+test("an agent conclusion is only the settled tail reply, never a mid-step or running one", () => {
+  const settled = toolItem("agent-mid", { type: "agent", description: "Review" }, { status: "done" });
+  const midChildren = new Map([[settled.id, [
+    { id: "m1", kind: "tool", status: "done", detail: { type: "bash", command: "make" }, title: "Build" },
+    { id: "m2", kind: "assistant", text: "Working on the second half." },
+    { id: "m3", kind: "tool", status: "done", detail: { type: "read", path: "/repo/x.js" }, title: "Read x" },
+  ]]]);
+  const mid = allText(cards.row({ id: settled.id, kind: "item", item: settled },
+    context({ children: midChildren, expanded: new Set([`kids:${settled.id}`]) })));
+  assert.doesNotMatch(mid, /Conclusion/, "a note followed by more tools stays in the step flow");
+  assert.match(mid, /Working on the second half\./, "the mid-step note is still shown in place");
+
+  const running = toolItem("agent-run", { type: "agent", description: "Review" }, { status: "running" });
+  const runChildren = new Map([[running.id, [
+    { id: "r1", kind: "tool", status: "done", detail: { type: "bash", command: "make" }, title: "Build" },
+    { id: "r2", kind: "assistant", text: "Still going." },
+  ]]]);
+  const active = allText(cards.row({ id: running.id, kind: "item", item: running },
+    context({ children: runChildren, expanded: new Set([`kids:${running.id}`]) })));
+  assert.doesNotMatch(active, /Conclusion/, "a running agent's reply is never a conclusion yet");
+  assert.match(active, /Still going\./);
 });
 
 // ── live window ────────────────────────────────────────────────────────────

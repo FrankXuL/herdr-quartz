@@ -359,6 +359,9 @@ function fileTitle(it, d, c, target, t) {
   const shown = shortPath(d.path, c.cwd);
   const line = lineOf(d);
   const rest = (it.title ?? "").replace(/^\S+\s+/, "").slice(String(d.path).length);
+  // When the title already carries a range (":12-40"), the trailing text owns
+  // the line suffix: the capsule must not append a second one.
+  const carriesRange = /^\s*:/.test(rest);
   return h_flex().flex_1().min_w(0).gap(6).items_center()
     .child(div().flex_none().text_size(12).text_color(t.muted).child(target.verb))
     .child(h_flex().id(`path-${it.id}`).flex_none().min_w(0).h(22).px(7).gap(2).items_center().rounded(6)
@@ -366,7 +369,7 @@ function fileTitle(it, d, c, target, t) {
       .hover((s) => s.bg(alpha(t.foreground, 0.12)).text_color(t.accent)).tooltip(`Open ${shown}`)
       .on_click((_e, cx) => { cx.stop_propagation(); c.openFile(d.path, line, cx); })
       .child(div().truncate().font_family(c.mono).text_size(12).child(shown))
-      .when(line > 1, (e) => e.child(div().font_family(c.mono).text_size(10.5).text_color(t.dim).child(`:${line}`))))
+      .when(line > 1 && !carriesRange, (e) => e.child(div().font_family(c.mono).text_size(10.5).text_color(t.dim).child(`:${line}`))))
     .when(Boolean(rest) && !/^\s*$/.test(rest), (e) => e.child(div().flex_none().font_family(c.mono).text_size(11.5).text_color(t.dim).child(rest.trim())));
 }
 
@@ -743,10 +746,14 @@ function waitingFor(it) {
 function agentCard(it, d, c) {
   const t = c.t;
   const kids = (c.children?.get(it.id) ?? []).filter((k) => k.kind !== "assistant" || k.text?.trim());
-  const final = [...kids].reverse().find((k) => k.kind === "assistant" && k.text?.trim()) ?? null;
-  const steps = final ? kids.filter((k) => k !== final) : kids;
   const open = c.expanded.has(`kids:${it.id}`);
   const active = it.status === "running" || it.status === "pending";
+  // Only a settled run whose last reply closes the step stream is a conclusion.
+  // A running agent, or an assistant note followed by more tools/thinking, is a
+  // step that stays where it happened.
+  const tail = kids.at(-1) ?? null;
+  const final = !active && tail?.kind === "assistant" && tail.text?.trim() ? tail : null;
+  const steps = final ? kids.filter((k) => k !== final) : kids;
   const latest = latestAgentTool(it, c.children);
   const live = open ? [] : cardLive(it, c.children);
   const latestActivity = latest ? latestActionLabel(latest, latest.detail ?? { type: "generic" })
