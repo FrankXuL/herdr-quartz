@@ -17,6 +17,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea } from "gpui-base";
 import { alpha, baseName, fileChip, icon, thumbnail } from "./util.js";
+import { normalizeQuoteChip, quoteChipLabel } from "./delegation.js";
 import { follow } from "./menus.js";
 import { keyHint } from "./shortcuts.js";
 import { PLATFORM } from "./platform.js";
@@ -121,6 +122,8 @@ export class Composer {
     this.value = "";
     this.cursor = 0; // where the last edit ended: the state has no getter for it
     this.chips = []; // {path, size, label, pending}: `size` as the host reads it (protocol.md v3.7), else null
+    this.quotes = []; // Quote Chips: {id, source, label, text} handed over explicitly
+    this.quotePreview = new Set(); // Quote Chip ids whose quoted text is expanded in the tray
     this.menu = null; // {kind: "slash"|"mentions"|"files", query, items, sel, start}
     this.history = null; // {list, i, text}
     this.recoveries = []; // failed/new drafts kept separate when the composer already contains another draft
@@ -237,11 +240,12 @@ export class Composer {
       text: this.value,
       message: this.message(),
       images: [...this.chips],
+      quotes: [...this.quotes],
     };
   }
 
   hasContent() {
-    return Boolean(this.message().trim() || this.chips.length);
+    return Boolean(this.message().trim() || this.chips.length || this.quotes.length);
   }
 
   hasDraft() {
@@ -272,6 +276,8 @@ export class Composer {
       im.pending ??= false;
       return im;
     });
+    this.quotes = [...(draft.quotes ?? [])];
+    this.quotePreview.clear();
     this.menu = null;
     this.history = null;
   }
@@ -392,18 +398,50 @@ export class Composer {
     if (ch) this.onRemoveChip?.(ch);
   }
 
+  // A Quote Chip is attached from a Primary Agent reply or a Delegation Run
+  // result; the same source twice stays one chip so the handoff stays legible.
+  // Restored drafts and freshly quoted replies normalize to the same chip even
+  // when their ids differ, so compare the visible identity too.
+  addQuote(chip) {
+    if (!chip) return null;
+    const quote = normalizeQuoteChip(chip);
+    const duplicate = this.quotes.some((q) => q.id === quote.id
+      || (q.source === quote.source && q.label === quote.label && q.text === quote.text));
+    if (!duplicate) this.quotes.push(quote);
+    return quote;
+  }
+
+  removeQuote(id) {
+    const i = this.quotes.findIndex((q) => q.id === id);
+    if (i < 0) return null;
+    this.quotePreview.delete(id);
+    return this.quotes.splice(i, 1)[0];
+  }
+
+  toggleQuotePreview(id) {
+    if (this.quotePreview.has(id)) this.quotePreview.delete(id);
+    else this.quotePreview.add(id);
+    return this.quotePreview.has(id);
+  }
+
   clear() {
     this.set("");
     this.chips = [];
+    this.quotes = [];
+    this.quotePreview.clear();
     this.menu = null;
     this.history = null;
   }
 
   context() {
+    // Text, an image chip or a Quote Chip is content: a draft that only carries
+    // handed-over context is not "empty" and must not hand ↑↓ to history or
+    // let a dialog card steal the keyboard.
+    const content = Boolean(this.value.trim() || this.chips.length || this.quotes.length);
     // A menu, or a select/confirm dialog while nothing is typed: ↑ ↓ Enter choose.
-    if (this.menu?.items?.length || (this.dialogKeys && !this.value.trim())) return "HerdrChatMenu";
-    if (this.askCard && !this.value.trim()) return this.askCard === "questions" ? "HerdrChatQuestions" : "HerdrChatAsk";
-    if (!this.value.trim() || (this.history && this.value === this.history.text)) return "HerdrChatEmpty";
+    if (this.menu?.items?.length || (this.dialogKeys && !content)) return "HerdrChatMenu";
+    if (this.askCard && !content) return this.askCard === "questions" ? "HerdrChatQuestions" : "HerdrChatAsk";
+    if (!content || (this.history && this.value === this.history.text)) return "HerdrChatEmpty";
     return "HerdrChatComposer";
   }
 
@@ -484,6 +522,24 @@ export class Composer {
   // footer row `c.footer` (model, thinking, context; statuses, ⋯) and the
   // send / stop button. `c` is the view's render context (cards.js).
   view(t, c) {
+    const quotes = this.quotes.map((quote) => {
+      const open = this.quotePreview.has(quote.id);
+      const remove = div().id(`quote-remove-${quote.id}`).cursor_pointer().rounded(4).hover((s) => s.text_color(t.foreground).bg(t.hover))
+        .on_click((_e, cx) => { cx.stop_propagation(); this.removeQuote(quote.id); cx.notify(); }).child(icon("x", 10));
+      const lines = quote.text.split("\n");
+      const preview = lines.slice(0, 6).join("\n");
+      const chip = h_flex().id(`quote-chip-${quote.id}`).gap(5).items_center().rounded(7).px(8).py(3)
+        .bg(alpha(t.accent, 0.12)).border_1().border_color(alpha(t.accent, 0.22)).text_color(t.accent).text_size(11).cursor_pointer()
+        .hover((s) => s.bg(alpha(t.accent, 0.2)))
+        .tooltip(open ? "Hide the quoted text" : "Preview the quoted text")
+        .on_click((_e, cx) => { cx.stop_propagation(); this.toggleQuotePreview(quote.id); cx.notify(); })
+        .child(icon(quote.source === "Delegation Run" ? "bot" : "message", 11))
+        .child(div().max_w(220).truncate().child(quoteChipLabel(quote)))
+        .child(remove);
+      return v_flex().id(`quote-row-${quote.id}`).flex_none().max_w_full().gap(3).child(chip)
+        .when(open, (e) => e.child(div().id(`quote-preview-${quote.id}`).pl(9).pr(4).text_size(11).line_height("16px").text_color(t.dim)
+          .child(`${preview}${lines.length > 6 ? "\n…" : ""}`)));
+    });
     const chips = this.chips.map((ch, i) => {
       const x = div().id(`chip-x-${i}`).cursor_pointer().rounded(4).hover((s) => s.text_color(t.foreground).bg(t.hover))
         .on_click((_e, cx) => { cx.stop_propagation(); this.removeChip(i); cx.notify(); }).child(icon("x", 11));
@@ -529,6 +585,7 @@ export class Composer {
       .when(this.focused, (e) => e.shadow_sm())
       .when(recoveries.length > 0, (e) => e.child(v_flex().px(8).pt(8).gap(4).children(recoveries)))
       .child(wrap)
+      .when(quotes.length > 0, (e) => e.child(h_flex().px(12).pt(8).pb(2).gap(6).flex_wrap().children(quotes)))
       .when(chips.length > 0, (e) => e.child(h_flex().px(12).pb(6).gap(6).flex_wrap().children(chips)))
       .child(h_flex().h(42).pl(8).pr(6).gap(4).items_center()
         .child(h_flex().flex_1().min_w(0).gap(2).items_center().overflow_hidden().child(c.footer ?? div())) // clips, never under the button

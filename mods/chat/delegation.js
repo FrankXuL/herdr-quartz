@@ -3,6 +3,106 @@ import { randomUUID } from "crypto";
 const TERMINAL = new Set(["completed", "stopped", "failed"]);
 const STATUSES = new Set(["starting", "running", "completed", "stopped", "failed"]);
 
+// ---- Quote Chips ------------------------------------------------------------
+//
+// A Quote Chip is one explicit piece of context the person attaches in the
+// composer: a finalized Primary Agent reply, or a completed Delegation Run's
+// result. Delegation Runs never push their output into the Primary Agent on
+// their own; only a person clicking Quote / Quote back creates one of these.
+// Attached chips travel as structured blocks beside the person's instruction so
+// the timeline can stay compact.
+
+export const QUOTE_HEADER = "--- Quote · ";
+export const QUOTE_FOOTER = "--- End Quote ---";
+
+export function quoteChipLabel(chip) {
+  return `${chip.source} · ${chip.label}`;
+}
+
+function quoteText(value) {
+  if (typeof value === "string") return value.replace(/\s+$/, "");
+  if (value == null) return "";
+  return JSON.stringify(value, null, 2);
+}
+
+export function normalizeQuoteChip(chip) {
+  const source = chip?.source === "Delegation Run" ? "Delegation Run" : "Primary Agent";
+  const label = String(chip?.label ?? (source === "Delegation Run" ? "result" : "reply")).trim() || "result";
+  return {
+    id: String(chip?.id ?? `${source === "Delegation Run" ? "run" : "reply"}:${label}`),
+    source,
+    label,
+    text: quoteText(chip?.text),
+  };
+}
+
+function replyLabel(text) {
+  const first = String(text ?? "").split("\n").map((line) => line.trim()).find(Boolean) ?? "";
+  if (!first) return "reply";
+  return `reply · ${first.length > 48 ? `${first.slice(0, 48)}…` : first}`;
+}
+
+export function quoteChipFromReply(item) {
+  const text = item?.text ?? "";
+  return normalizeQuoteChip({
+    id: `reply:${item?.id ?? "message"}`,
+    source: "Primary Agent",
+    label: replyLabel(text),
+    text,
+  });
+}
+
+export function quoteChipFromDelegationRun(run) {
+  return normalizeQuoteChip({
+    id: `run:${run?.id ?? "delegation"}`,
+    source: "Delegation Run",
+    label: String(run?.label ?? run?.provider ?? "result"),
+    text: quoteText(run?.result) || quoteText(run?.error),
+  });
+}
+
+// A quoted body may itself contain a delimiter line; escape it so the block
+// boundaries stay unambiguous, and restore it when reading the block back.
+function escapeQuoteBody(text) {
+  return String(text ?? "").replace(/^(--- Quote · .*? ---|--- End Quote ---)$/gm, "\\$1");
+}
+
+function unescapeQuoteBody(text) {
+  return String(text ?? "").replace(/^\\(--- Quote · .*? ---|--- End Quote ---)$/gm, "$1");
+}
+
+export function serializeQuoteChip(chip) {
+  return `${QUOTE_HEADER}${chip.source} · ${chip.label} ---\n${escapeQuoteBody(chip.text)}\n${QUOTE_FOOTER}`;
+}
+
+export function serializeQuoteChips(chips = []) {
+  return chips.map(serializeQuoteChip).join("\n\n");
+}
+
+export function composeOutgoingMessage(instruction, chips = []) {
+  const body = String(instruction ?? "").replace(/\s+$/, "");
+  const context = serializeQuoteChips((chips ?? []).map(normalizeQuoteChip));
+  if (!context) return body;
+  // The instruction stays first so the host still reads a leading `/skill`
+  // command; the quoted context follows as its structured block.
+  return body ? `${body}\n\n${context}` : context;
+}
+
+export function parseQuotedMessage(text) {
+  const source = String(text ?? "");
+  const quotes = [];
+  const re = /^--- Quote · (.*?) · (.*?) ---\n([\s\S]*?)\n--- End Quote ---$/gm;
+  let rest = "";
+  let at = 0;
+  for (const match of source.matchAll(re)) {
+    rest += source.slice(at, match.index);
+    at = match.index + match[0].length;
+    quotes.push(normalizeQuoteChip({ id: `parsed:${quotes.length}`, source: match[1], label: match[2], text: unescapeQuoteBody(match[3]) }));
+  }
+  rest += source.slice(at);
+  return { quotes, instruction: quotes.length ? rest.trim() : source };
+}
+
 function errorText(error) {
   if (typeof error === "string") return error;
   if (error && typeof error.message === "string") return error.message;

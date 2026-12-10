@@ -15,6 +15,7 @@ import { absTime, alpha, baseName, count, duration, fileChip, icon, money, plura
 import { blocks, copyButton, diffView, outputBox, prose, textDiff } from "./rich.js";
 import { cardLive, defaultOpen, groupCards, groupSummary } from "./rows.js";
 import { SPACE } from "./space.js";
+import { QUOTE_HEADER, parseQuotedMessage, quoteChipLabel } from "./delegation.js";
 
 const MAX_LINES = 400;
 
@@ -75,7 +76,7 @@ function images(paths, sizes, owner, c) {
 
 // Under a message: when it was, copy, and (user) edit and resend. Fades in
 // on hover; the run's footer, when given, stays.
-function actions(it, footer, c, { align = "start", text } = {}) {
+function actions(it, footer, c, { align = "start", text, quote = false } = {}) {
   const t = c.t;
   const on = it && c.hover === it.id;
   const btn = (id, ic, tip, fn) => h_flex().id(id).h(22).w(24).items_center().justify_center().rounded(6).cursor_pointer()
@@ -84,6 +85,11 @@ function actions(it, footer, c, { align = "start", text } = {}) {
     .child(div().id(`ts-${it.id}`).px(4).text_size(11).text_color(t.dim).tooltip(absTime(it.ts)).child(relTime(it.ts, c.now)))
     .when(on, (e) => e.child(copyButton(`msg:${it.id}`, text ?? it.text ?? "", c, { size: 12.5 }))
       .when(it.kind === "user", (x) => x.child(btn(`edit-${it.id}`, "pencil", "Edit and resend", (_e, cx) => c.editResend(it, cx)))))
+    : null;
+  // Quote sits outside the hover-faded row: one click hands a Primary Agent reply
+  // to the composer as a Quote Chip, without copying its text in.
+  const quoteBtn = quote && it?.kind === "assistant" && String(it.text ?? "").trim()
+    ? btn(`quote-${it.id}`, "corner-up-right", "Quote this reply in the composer", (_e, cx) => c.quoteReply(it, cx))
     : null;
   let foot = null;
   if (footer) {
@@ -97,7 +103,7 @@ function actions(it, footer, c, { align = "start", text } = {}) {
     foot = div().id(`foot-${it?.id ?? "run"}`).text_size(11).text_color(t.dim).tooltip(tip).child(parts.join(" · "));
   }
   return h_flex().h(SPACE.slot).gap(8).items_center().when(align === "end", (e) => e.justify_end())
-    .children(foot ? [foot] : []).children(acts ? [acts] : []);
+    .children(foot ? [foot] : []).children(quoteBtn ? [quoteBtn] : []).children(acts ? [acts] : []);
 }
 
 function hoverable(el, it, c) {
@@ -110,6 +116,25 @@ function user(it, c) {
   const from = it.from ?? env.from;
   const text = env.from ? env.text : it.text;
   if (from) return report(it, from, text, c); // an `hc send` report (external, or queued first)
+  // Quote Chips travel inside the text as structured blocks. The timeline shows
+  // them as compact, expandable chips: the full quote stays one click away and
+  // never floods the conversation.
+  const quoted = typeof text === "string" && text.includes(QUOTE_HEADER) ? parseQuotedMessage(text) : null;
+  const quotes = quoted?.quotes ?? [];
+  const message = quotes.length ? quoted.instruction : text;
+  const quoteRow = quotes.length ? v_flex().gap(4).children(quotes.map((q, i) => {
+    const key = `quote:${it.id}:${i}`;
+    const open = c.expanded.has(key);
+    return v_flex().gap(3)
+      .child(h_flex().id(`msg-quote-${it.id}-${i}`).flex_none().gap(5).items_center().rounded(6).px(7).py(2)
+        .bg(alpha(t.accent, 0.12)).text_color(t.accent).text_size(11).cursor_pointer().hover((s) => s.bg(alpha(t.accent, 0.2)))
+        .on_click((_e, cx) => c.toggle(key, cx))
+        .child(icon(q.source === "Delegation Run" ? "bot" : "message", 11))
+        .child(div().max_w(240).truncate().child(quoteChipLabel(q)))
+        .child(icon(open ? "chevron-up" : "chevron-down", 10)))
+      .when(open, (e) => e.child(div().pl(6).text_size(12.5).line_height("19px").text_color(t.muted)
+        .child(prose(`msg-quote-${it.id}-${i}-text`, q.text || " ", c.openLink))));
+  })) : null;
   const tags = [];
   if (from) tags.push(h_flex().gap(4).items_center().child(icon("message", 11)).child(`from ${from}`));
   else if (it.source === "external") tags.push(div().child("from outside"));
@@ -118,7 +143,7 @@ function user(it, c) {
   if (it.images) tags.push(h_flex().gap(4).items_center().child(icon("image", 11)).child(plural(it.images, "image")));
   // The actions sit left of the bubble, on its last line: no extra height.
   const b = SPACE.bubble;
-  const body = (key) => div().text_size(14).line_height(`${SPACE.lineH}px`).child(prose(`md-${it.id}${key}`, text || " ", c.openLink));
+  const body = (key) => div().text_size(14).line_height(`${SPACE.lineH}px`).child(prose(`md-${it.id}${key}`, message || " ", c.openLink));
   const skills = skillsOf(it);
   // What the agent got for each skill opened, under the pills.
   const skillBody = skills.flatMap((s, i) => (s.body && c.expanded.has(skillKey(it, i))
@@ -128,13 +153,14 @@ function user(it, c) {
   // else under them (as the bubble's own rows: a nested column sizes the text too narrow).
   const pills = () => h_flex().gap(6).flex_wrap().items_center().children(skills.map((s, i) => skillPill(it, s, i, c)));
   let content;
-  if (!skills.length) content = [body("")];
-  else if (!text) content = [pills(), ...skillBody];
+  if (!skills.length) content = message || !quoteRow ? [body("")] : [];
+  else if (!message) content = [pills(), ...skillBody];
   // One pill sits beside a short line; several wrap as a row of their own (beside the text, it can't size itself).
-  else if (skills.length === 1 && !text.includes("\n") && text.length <= 80) content = [h_flex().gap(8).items_center().child(skillPill(it, skills[0], 0, c)).child(body("-i").flex_1().min_w(0)), ...skillBody];
+  else if (skills.length === 1 && !message.includes("\n") && message.length <= 80) content = [h_flex().gap(8).items_center().child(skillPill(it, skills[0], 0, c)).child(body("-i").flex_1().min_w(0)), ...skillBody];
   else content = [pills(), ...skillBody, body("-s")];
+  if (quoteRow) content = [...content, quoteRow];
   return hoverable(h_flex().gap(6).items_end().justify_end(), it, c)
-    .child(div().flex_none().pb(2).child(actions(it, null, c, { align: "end", text: typedText(it, text) })))
+    .child(div().flex_none().pb(2).child(actions(it, null, c, { align: "end", text: typedText(it, message) })))
     .child(v_flex().max_w(Math.round(c.colW * 0.85)).gap(6).px(b.x).py(b.y).rounded(b.r).bg(t.raised)
       .when(tags.length > 0, (e) => e.child(h_flex().gap(8).text_size(11).text_color(t.dim).children(tags)))
       .children(content)
@@ -198,8 +224,8 @@ function assistant(it, c, footer, slot) {
     .when(it.stopReason === "length", (e) => e.child(div().text_size(11.5).text_color(t.blocked).child("Stopped at the length limit")))
     .when(it.stopReason !== "aborted" && (Boolean(it.error) || it.stopReason === "error"), (e) => e.child(h_flex().gap(6).items_center().text_size(12).text_color(t.ansi1)
       .child(icon("alert", 12)).child(it.error ?? "The model returned an error")))
-    .when(slot && !it.streaming, (e) => e.child(actions(it, footer, c)))
-    .when(over, (e) => e.child(h_flex().absolute().right(0).bottom(0).pl(4).rounded(8).bg(t.background).child(actions(it, null, c))));
+    .when(slot && !it.streaming, (e) => e.child(actions(it, footer, c, { quote: true })))
+    .when(over, (e) => e.child(h_flex().absolute().right(0).bottom(0).pl(4).rounded(8).bg(t.background).child(actions(it, null, c, { quote: true }))));
 }
 
 // "Thinking… 4s" (pulsing) while it streams; "Thought for 6s" after,
@@ -391,17 +417,43 @@ export function delegation(r, c) {
   const status = DELEGATION_STATUS[run.status] ?? run.status ?? "Queued";
   const statusColor = run.status === "failed" ? t.ansi1 : active ? t.working : run.status === "stopped" ? t.dim : t.ansi2;
   const label = run.label || PROVIDER_NAMES[run.provider] || run.provider || "Agent";
+  // A finished run's result or error that actually has text can be quoted back
+  // by hand: the Delegation Run never injects itself (ADR-0002).
+  const quotableText = [run.result, run.error].map((value) => detailText(value).trim()).find(Boolean) ?? "";
+  const quotable = Boolean(quotableText) && !active;
   const head = h_flex().id(`delegation-${run.id}`).h(34).px(10).gap(8).items_center()
     .child(providerIcon(run.provider, 14))
     .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(t.foreground).child(label))
     .child(div().flex_none().text_size(11.5).text_color(statusColor).child(status))
+    .when(quotable, (e) => e.child(h_flex().id(`delegation-quote-${run.id}`).flex_none().px(7).h(22).items_center().rounded(6)
+      .cursor_pointer().text_size(11.5).text_color(t.accent).hover((s) => s.bg(t.hover)).tooltip("Quote this result back into the composer")
+      .child("Quote back").on_click((_e, cx) => { cx.stop_propagation(); c.quoteDelegation(run, cx); })))
     .when(Boolean(run.sessionId) && !run.sessionClosed, (e) => e.child(h_flex().id(`delegation-close-${run.id}`).flex_none().px(7).h(22).items_center().rounded(6)
       .cursor_pointer().text_size(11.5).text_color(t.dim).hover((s) => s.bg(t.hover)).child("Close")
       .on_click((_e, cx) => { cx.stop_propagation(); c.closeDelegation?.(run.sessionId, cx); })))
     .when(active, (e) => e.child(h_flex().id(`delegation-stop-${run.id}`).flex_none().px(7).h(22).items_center().rounded(6)
       .cursor_pointer().text_size(11.5).text_color(t.ansi1).hover((s) => s.bg(t.hover)).child("Stop")
       .on_click((_e, cx) => { cx.stop_propagation(); c.stopDelegation(run.id, cx); })));
-  const summary = String(run.text ?? "").replace(/\s+/g, " ").trim();
+  // The dispatched prompt may carry Quote Chips. Show its instruction as the
+  // card's summary, and the quotes as compact chips that expand on demand,
+  // instead of letting the raw serialized blocks flood the timeline.
+  const prompt = String(run.text ?? "");
+  const quoted = prompt.includes(QUOTE_HEADER) ? parseQuotedMessage(prompt) : null;
+  const summary = (quoted?.quotes?.length ? quoted.instruction : prompt).replace(/\s+/g, " ").trim();
+  const quoteChips = quoted?.quotes?.length ? h_flex().px(10).pb(6).gap(5).flex_wrap().children(quoted.quotes.map((quote, i) => {
+    const key = `delegation-quote:${run.id}:${i}`;
+    const open = c.expanded.has(key);
+    return v_flex().gap(2)
+      .child(h_flex().id(`delegation-chip-${run.id}-${i}`).flex_none().gap(5).items_center().rounded(6).px(7).py(2)
+        .bg(alpha(t.accent, 0.12)).text_color(t.accent).text_size(11).cursor_pointer().hover((s) => s.bg(alpha(t.accent, 0.2)))
+        .tooltip(open ? "Hide the quoted text" : "Preview the quoted text")
+        .on_click((_e, cx) => c.toggle(key, cx))
+        .child(icon(quote.source === "Delegation Run" ? "bot" : "message", 11))
+        .child(div().max_w(240).truncate().child(quoteChipLabel(quote)))
+        .child(icon(open ? "chevron-up" : "chevron-down", 10)))
+      .when(open, (e) => e.child(div().id(`delegation-chip-text-${run.id}-${i}`).pl(6).text_size(12).line_height("18px").text_color(t.muted)
+        .child(prose(`delegation-chip-prose-${run.id}-${i}`, quote.text || " ", c.openLink))));
+  })) : null;
   const details = [];
   if (open && run.error != null) details.push(h_flex().flex_wrap().gap(6).items_start()
     .child(div().flex_none().text_size(11.5).text_color(t.ansi1).child("Error"))
@@ -415,6 +467,7 @@ export function delegation(r, c) {
     .border_color(run.status === "failed" ? alpha(t.ansi1, 0.45) : t.border).bg(t.surface)
     .child(head)
     .when(Boolean(summary), (e) => e.child(div().px(10).pb(4).min_w(0).truncate().text_size(11.5).text_color(t.muted).child(summary)))
+    .when(Boolean(quoteChips), (e) => e.child(quoteChips))
     .when(Boolean(progress), (e) => e.child(h_flex().px(10).pb(7).gap(6).items_center().text_size(11.5).text_color(t.dim)
       .child(active ? spinner(10, statusColor) : div().w(10).flex_none())
       .child(div().min_w(0).truncate().child(progress))))
