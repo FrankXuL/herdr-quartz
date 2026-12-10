@@ -1,5 +1,6 @@
 {
   "layout:quartz": {
+    "cmd-f": "wb-titlebar.noop",
     "cmd-p": "wb-titlebar.search-files",
     "cmd-s": "ide-editor.save",
     "cmd-shift-e": "wb-tools.files",
@@ -10,5 +11,11 @@
     "cmd-b": "wb-tools.toggle-panel",
     "cmd-i": "mod.open:new-chat",
     "cmd-shift-h": "wb-tools.history"
+  },
+  "mod:ide-editor": {
+    "cmd-f": "ide-editor.find"
+  },
+  "mod:chat": {
+    "cmd-f": "chat.find"
   }
 }

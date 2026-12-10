@@ -176,7 +176,7 @@ async function assertSelection(fixture, optionalList) {
   assert.deepEqual(keys["layout:quartz"], expectedQuartz);
   assert.deepEqual(keys.global, initialKeys.global);
   assert.deepEqual(keys["layout:other"], initialKeys["layout:other"]);
-  assert.deepEqual(Object.keys(keys).sort(), ["global", "layout:other", "layout:quartz"]);
+  assert.deepEqual(Object.keys(keys).sort(), ["global", "layout:other", "layout:quartz", "mod:chat", "mod:ide-editor"]);
   await assertConfigLinks(fixture);
 }
 
