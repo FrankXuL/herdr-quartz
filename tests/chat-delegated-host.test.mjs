@@ -274,6 +274,27 @@ test("delegationAdapter reads a dynamic cwd when the delegated host starts", asy
   assert.equal(reads, 1, "the cwd callback is sampled once at host startup");
 });
 
+test("a restored delegated host attaches --session and reports the agent's native session file", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const cx = fakeCx(runtime.clock);
+  const adapter = runtime.delegationAdapter({ cx, cwd: "/work/tree", parentTerminal: "t-main" });
+  const host = await adapter.startHost({
+    id: "chat-restored", provider: "codex", label: "codex #1",
+    sessionFile: "/native/sess-1.jsonl",
+    onUpdate: (update, runId) => updates.push([runId, update]),
+  });
+
+  const argv = runtime.started[0];
+  assert.equal(argv[argv.indexOf("--session") + 1], "/native/sess-1.jsonl",
+    "a restored session resumes its own native conversation, like the primary Chat's host");
+
+  runtime.link.patch(1, { sessionFile: "/native/sess-2.jsonl" }, []);
+  await until(() => updates.some(([runId, update]) => runId === null && update.sessionFile === "/native/sess-2.jsonl"),
+    "the host's native session file to reach the controller");
+  host.close();
+});
+
 test("Connection applies a host patch before its res and reports the live tool as progress", async () => {
   const updates = [];
   const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
@@ -893,7 +914,7 @@ test("the Peek dialog attaches to the very host the next Delegation Run is sent 
     now: () => runtime.clock.value,
   });
   const first = await acceptDelegatedRun(controller, runtime, { provider: "codex", text: "First" });
-  const peek = controller.peek(first.sessionId);
+  const peek = await controller.peek(first.sessionId);
 
   // Herdr's Peek dialog is the chat view of this Delegated Session (its chat id)
   // attached to this terminal: one host, so its footer controls — model,
@@ -906,7 +927,7 @@ test("the Peek dialog attaches to the very host the next Delegation Run is sent 
   const second = await acceptDelegatedRun(controller, runtime, { sessionId: first.sessionId, text: "Second" }, 3);
   assert.equal(runtime.started.length, 1, "the later Delegation Run reuses the host the Peek dialog attaches to");
   assert.equal(second.terminal, peek.terminal);
-  assert.equal(controller.peek(first.sessionId).terminal, peek.terminal);
+  assert.equal((await controller.peek(first.sessionId)).terminal, peek.terminal);
   assert.equal(runtime.link.sent.filter((record) => record.t === "req" && record.op === "send").length, 2,
     "both runs travel over that one delegated host's socket");
 

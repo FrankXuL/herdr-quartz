@@ -549,7 +549,7 @@ test("dismissing recovery releases only unshared ready images and preserves curr
 });
 
 test("child chats keep file mentions and normal sends without delegation providers", async () => {
-  assert.match(mainSource, /if\s*\(!this\.sub\)\s*\{\s*this\.delegation\s*=\s*new DelegationController\(/,
+  assert.match(mainSource, /if\s*\(!this\.sub\)\s*\{[\s\S]*?this\.delegation\s*=\s*new DelegationController\(/,
     "only a primary agent chat should own a delegation controller");
   const delegationProviders = extractMethod(mainSource, "  delegationProviders() {", { message: (error) => error?.message ?? String(error) });
   const updateMenu = extractMethod(mainSource, "  updateMenu(cx) {", {

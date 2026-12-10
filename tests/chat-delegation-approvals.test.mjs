@@ -227,7 +227,7 @@ test("Peek hands out the warm host's terminal, and the next Delegation Run stays
   const { controller, started } = controllerWith(host);
   const first = await controller.dispatch({ provider: "codex", text: "First", images: [] });
 
-  assert.deepEqual(controller.peek(first.sessionId), {
+  assert.deepEqual(await controller.peek(first.sessionId), {
     chat: first.sessionId, provider: "codex", terminal: "t-codex-1",
   }, "the Peek dialog attaches to the very host that serves this Delegated Session");
   assert.equal(first.terminal, "t-codex-1");
@@ -237,7 +237,7 @@ test("Peek hands out the warm host's terminal, and the next Delegation Run stays
   assert.equal(second.terminal, "t-codex-1", "and its tuning therefore still applies to later runs");
 
   await controller.closeSession(first.sessionId);
-  assert.equal(controller.peek(first.sessionId), null, "a closed session has no Peek to attach to");
+  assert.equal(await controller.peek(first.sessionId), null, "a closed session has no Peek to attach to");
   assert.equal(controller.sessionState(first.sessionId).terminal, null);
 });
 

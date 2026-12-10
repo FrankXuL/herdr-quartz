@@ -471,8 +471,11 @@ export function delegation(r, c) {
   const promoted = Boolean(session?.promoted);
   // The live session state wins: a closed session's host is gone, whatever its run recorded.
   const terminal = session ? session.terminal : run.terminal ?? null;
+  // A restored or previously closed Delegated Session is cold until a click
+  // asks for it: Peek and ↗ Tab relaunch it on its saved native session file.
+  const resumable = Boolean(session?.resumable);
   const peekable = Boolean(run.sessionId) && !run.sessionClosed;
-  const promotable = peekable && Boolean(terminal) && !promoted;
+  const promotable = peekable && (Boolean(terminal) || resumable) && !promoted;
   // A finished run's result or error that actually has text can be quoted back
   // by hand: the Delegation Run never injects itself (ADR-0002).
   const quotableText = [run.result, run.error].map((value) => detailText(value).trim()).find(Boolean) ?? "";

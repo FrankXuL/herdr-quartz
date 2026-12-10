@@ -74,10 +74,27 @@ export function latestAgentTool(card, children) {
 }
 
 // Merge the host's primary stream and the controller's dispatch-ordered runs.
+// A restored run carries the Primary Agent item it was dispatched after
+// (`anchorItemId`): it goes right behind that item, in dispatch order, whatever
+// the clocks said across a restart. A run whose anchor is gone (or that never
+// had one) still merges by time, as live runs always have.
 // Same-time primary items stay ahead, even when their timestamps recur later
 // in the host stream.
-function orderedEvents(items, runs) {
+function orderedEvents(items, allRuns) {
   const primary = items.filter((it) => !it.parent);
+  const ids = new Set(primary.map((it) => it.id));
+  const anchored = new Map();
+  const runs = [];
+  for (const run of allRuns) {
+    const anchor = run.anchorItemId;
+    if (!anchor || !ids.has(anchor)) {
+      runs.push(run);
+      continue;
+    }
+    const list = anchored.get(anchor);
+    if (list) list.push(run);
+    else anchored.set(anchor, [run]);
+  }
   const lastAt = new Map();
   for (let i = 0; i < primary.length; i++) {
     const ts = finiteTs(primary[i].ts);
@@ -116,7 +133,14 @@ function orderedEvents(items, runs) {
   }
   while (i < primary.length) events.push({ kind: "item", item: primary[i++] });
   while (j < runs.length) events.push({ kind: "delegation", run: runs[j++] });
-  return events;
+  if (!anchored.size) return events;
+  const merged = [];
+  for (const event of events) {
+    merged.push(event);
+    if (event.kind !== "item") continue;
+    for (const run of anchored.get(event.item.id) ?? []) merged.push({ kind: "delegation", run });
+  }
+  return merged;
 }
 
 // state: ChatState. Returns rows: {id, kind: "item"|"group"|"delegation"|"footer"|"activity", ...},

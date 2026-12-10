@@ -99,10 +99,22 @@ class DelegatedHost {
     this.runs = [];
     this.lastBusy = false;
     this.dialogKey = null;
+    this.sessionFile = undefined;
   }
 
   #emit(run, update) {
     this.onUpdate?.(update, run.runId);
+  }
+
+  // The agent's own native session file, as the host reports it in its state.
+  // The controller saves it on the Delegated Session so a later cold relaunch
+  // can attach a new host to the very same conversation.
+  #emitSessionFile() {
+    const value = this.store.state.sessionFile;
+    const sessionFile = typeof value === "string" && value ? value : null;
+    if (sessionFile === this.sessionFile || sessionFile === null) return;
+    this.sessionFile = sessionFile;
+    this.onUpdate?.({ sessionFile }, null);
   }
 
   // The dialog the host blocks on, without a run id: it belongs to the whole
@@ -204,6 +216,7 @@ class DelegatedHost {
       if (run.completionPending && run.accepted) this.queueFinish(run);
       if (run.accepted && !run.terminal) this.updateProgress(run);
     }
+    this.#emitSessionFile();
     this.#emitDialog();
   }
 
@@ -465,7 +478,7 @@ export function delegationAdapter({ cx, cwd, parentTerminal }) {
     throw new Error("The primary chat host has not started yet");
   };
 
-  async function startHost({ id, provider, label, onUpdate }) {
+  async function startHost({ id, provider, label, onUpdate, sessionFile = null }) {
     if (!validChatId(id)) throw new Error(`invalid delegated chat id: ${id}`);
     await providerRegistryReady();
     if (!PROVIDERS.includes(provider)) throw new Error(`unknown delegated provider: ${provider}`);
@@ -489,6 +502,9 @@ export function delegationAdapter({ cx, cwd, parentTerminal }) {
       "--label", `herdr-chat.session-label=${label || provider}`,
       "--", ...hostArgv(cfg, cfg.host, Object.entries(env).map(([key, value]) => `${key}=${value}`)),
       "serve", "--chat", id, "--cwd", hostCwd, "--state-dir", stateDir(), "--app-home", appHome(), "--provider", provider,
+      // A restored (or already saved) Delegated Session continues the agent's own
+      // native conversation, exactly as the primary Chat's host does.
+      ...(sessionFile ? ["--session", sessionFile] : []),
       ...(agent.command ? [`--${provider}`, agent.command] : []),
       ...(agent.args.length ? ["--", ...agent.args] : []),
     ];

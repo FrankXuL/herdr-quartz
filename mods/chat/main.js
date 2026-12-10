@@ -28,13 +28,15 @@
 import { View, div } from "gpui-kit";
 import { fps_monitor } from "gpui-fps";
 import { v_flex, h_flex, Popup, InputState, Input, ScrollHandle } from "gpui-base";
-import { agents, appHome, closeOverlay, focused, hc, home, nextCommand, notify, openOverlay, panes, props, run, settings, setShared, shared, spaces, terminals, theme, updates, window as appWindow } from "herdr";
+import { agents, appHome, closeOverlay, focused, hc, home, nextCommand, notify, openOverlay, panes, props, readTextFile, run, settings, setShared, shared, spaces, terminals, theme, updates, window as appWindow, writeTextFile } from "herdr";
+import * as fs from "fs/promises";
 import { modPanes, readDoc } from "./place.js";
 import { getDoc, hideHost, locate } from "./hostpane.js";
 import { SHORTCUTS, actionName, chordOf, errors as keyErrors, keyHint, loadShortcuts, shortcuts, withKey } from "./shortcuts.js";
 import { keepKeys } from "./keymap.js";
-import { Connection, NotTaken, delegationAdapter, readConfig, readRegistry, registeredHost, runsHost } from "./connection.js";
+import { Connection, NotTaken, delegationAdapter, readConfig, readRegistry, registeredHost, runsHost, stateDir } from "./connection.js";
 import { DelegationController, QUOTE_HEADER, composeOutgoingMessage, markDelegationPromoted, parseQuotedMessage, quoteChipFromReply, quoteChipFromDelegationRun } from "./delegation.js";
+import { DelegationSidecar } from "./sidecar.js";
 import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
 import { findMatches, stepMatch } from "./find.js";
@@ -62,6 +64,37 @@ const COL_WIDTH_HANDLE = 8;
 const FAST_MS = 10_000; // how long a new chat or host is polled fast (100 ms) for its place and its host's hiding
 const APP_READ_AFTER_ECHO = 380; // ms from seeing a label echo to just before the app's next read (beforeAppRead)
 let VIEWS = 0;
+
+// The delegation sidecar's file access (ADR-0001). Reads tolerate a missing
+// manifest; a write is a same-directory temp file renamed into place, so a
+// crash or a second Herdr window never leaves a half-written manifest. Where a
+// rename isn't available, the app's writeTextFile replaces the whole file
+// atomically once its current content is known.
+function delegationSidecarIo(dir) {
+  return {
+    read: async (path) => {
+      try { return await readTextFile(path); } catch { return null; }
+    },
+    write: async (path, text) => {
+      try { await fs.mkdir(dir, { recursive: true }); } catch {}
+      const tmp = `${path}.${hexId(12)}.tmp`;
+      let staged = false;
+      try {
+        await writeTextFile(tmp, text, null);
+        staged = true;
+      } catch {}
+      if (staged) {
+        try {
+          await fs.rename(tmp, path);
+          return;
+        } catch {}
+      }
+      const current = await readTextFile(path).catch(() => null);
+      try { await writeTextFile(path, text, current); } catch {}
+      if (staged) await fs.unlink(tmp).catch(() => {});
+    },
+  };
+}
 
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 
@@ -236,12 +269,19 @@ export default class HerdrChat extends View {
       log: (m) => this.log(m),
     });
     if (!this.sub) {
+      this.primarySessionFile = null;
+      this.delegationPersist = new DelegationSidecar({
+        chatId: this.chat,
+        dir: `${stateDir()}/delegations`,
+        io: delegationSidecarIo(`${stateDir()}/delegations`),
+      });
       this.delegation = new DelegationController({
         ...delegationAdapter({
           cx,
           cwd: () => this.cwd ?? this.store.state.cwd ?? home(),
           parentTerminal: () => this.conn.hostTerminal()?.address ?? this.conn.started?.address ?? null,
         }),
+        persist: this.delegationPersist,
         openTab: (target) => this.openDelegationTab(target),
         onChange: () => { this.debug.mark(); cx.notify(); },
       });
@@ -914,6 +954,24 @@ export default class HerdrChat extends View {
 
   afterState(cx) {
     const s = this.store.state;
+    // The Primary Agent's native session file scopes its delegations: `/new`
+    // and a `/resume` pick move the timeline to the arriving scope and save the
+    // leaving one, so two primary conversations never see each other's cards.
+    if (this.delegation) {
+      const file = typeof s.sessionFile === "string" && s.sessionFile ? s.sessionFile : null;
+      if (file !== this.primarySessionFile) {
+        this.primarySessionFile = file;
+        cx.spawn(async (cx) => {
+          try {
+            await this.delegation.setPrimarySession(file);
+          } catch (e) {
+            this.log(`delegations scope: ${message(e)}`);
+          }
+          this.debug.mark();
+          cx.notify();
+        });
+      }
+    }
     // A permission or questions card leaves the keyboard in the composer
     // (number keys, Enter and Esc answer while it's empty).
     this.dialog.sync(s.dialog);
@@ -1058,9 +1116,19 @@ export default class HerdrChat extends View {
     const text = (draft.quotes?.length ? composeOutgoingMessage(instruction, draft.quotes) : instruction).replace(/\s+$/, "");
     const images = draft.images.map((image) => image.path);
     if (!text.trim() && !images.length) return;
+    // The Primary Agent's newest top-level message: the item a restored
+    // timeline puts this run right behind, whatever the clocks did.
+    const anchorItemId = (() => {
+      const items = this.store?.items ?? [];
+      for (let i = items.length - 1; i >= 0; i--) {
+        const it = items[i];
+        if (!it.parent && it.kind !== "notice") return it.id;
+      }
+      return null;
+    })();
     const payload = draft.kind === "session"
-      ? { kind: "session", sessionId: draft.sessionId, provider: draft.provider, label: draft.label, text, images, mode }
-      : { kind: "provider", provider: draft.provider, label: draft.label, text, images, mode };
+      ? { kind: "session", sessionId: draft.sessionId, provider: draft.provider, label: draft.label, text, images, mode, ...(anchorItemId ? { anchorItemId } : {}) }
+      : { kind: "provider", provider: draft.provider, label: draft.label, text, images, mode, ...(anchorItemId ? { anchorItemId } : {}) };
     this.editingQueued = null;
     const pendingDraft = this.composer.holdDraft(draft);
     this.composer.clear();
@@ -1860,30 +1928,49 @@ export default class HerdrChat extends View {
   // Peek: the Delegated Session in Herdr's dialog over this Chat, attached to
   // its warm host, so the full multi-run history, tool logs and diffs show and
   // its footer controls tune the same session the next Delegation Run uses.
+  // A restored (cold) session is lazily relaunched on its saved session file:
+  // opening Peek never starts anything until the person asks for it.
   peekDelegation(sessionId, cx) {
     if (!sessionId) return;
-    const target = this.delegation?.peek(sessionId);
-    if (!target?.terminal) return this.flash("That Delegated Session isn't running yet", cx);
-    const cwd = this.cwd ?? this.store.state.cwd;
-    openOverlay({ mod: MOD, kind: "dialog", width: 0.8, height: 0.8, props: {
-      chat: target.chat,
-      peek: target.terminal,
-      ...(target.provider ? { provider: target.provider } : {}),
-      ...(cwd ? { cwd } : {}),
-    } });
-    this.lastPeek = target;
-    this.debug.mark();
-    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const target = await this.delegation?.peek(sessionId);
+        if (!target?.terminal) {
+          this.flash(target?.reason === "unresumable" ? "That Delegated Session has no saved conversation to resume yet"
+            : target?.reason === "promoted" ? "That Delegated Session already lives in its own tab"
+              : "That Delegated Session isn't running yet", cx);
+          return;
+        }
+        const cwd = this.cwd ?? this.store.state.cwd;
+        openOverlay({ mod: MOD, kind: "dialog", width: 0.8, height: 0.8, props: {
+          chat: target.chat,
+          peek: target.terminal,
+          ...(target.provider ? { provider: target.provider } : {}),
+          ...(cwd ? { cwd } : {}),
+        } });
+        this.lastPeek = target;
+      } catch (e) {
+        this.flash(`Peek: ${message(e)}`, cx);
+      }
+      this.debug.mark();
+      cx.notify();
+    });
   }
 
   // Open as Tab from a Delegation Run card. DelegationController.promote marks
-  // the session promoted first, so the parent Chat's close never ends it.
+  // the session promoted first, so the parent Chat's close never ends it. A
+  // restored cold session is relaunched on its saved session file first.
   promoteDelegation(sessionId, cx) {
     if (!sessionId) return;
     cx.spawn(async (cx) => {
       try {
         const opened = await this.delegation.promote(sessionId);
-        if (!opened.ok) this.flash(opened.reason === "starting" ? "That Delegated Session is still starting" : "That Delegated Session can't open as a tab", cx);
+        if (!opened.ok) {
+          this.flash(opened.reason === "starting" ? "That Delegated Session is still starting"
+            : opened.reason === "unresumable" ? "That Delegated Session has no saved conversation to resume yet"
+              : opened.reason === "promoted" ? "That Delegated Session already lives in its own tab"
+                : "That Delegated Session can't open as a tab", cx);
+        }
       } catch (e) {
         this.flash(`Open as tab: ${message(e)}`, cx);
       }
@@ -2589,7 +2676,8 @@ export default class HerdrChat extends View {
       expanded: [...this.expanded], full: [...this.full.keys()],
       sticky: this.timeline.sticky, top: Math.round(this.timeline.top), viewH: this.timeline.viewH, scale: uiScale(), rowsAt: this.timeline.rowsAt(), shown: this.timeline.shown,
       composer: { text: this.composer.value, pills: this.composer.tokens().map((x) => ({ ...x.range, id: x.token.id, label: x.token.label ?? null })), cursor: this.composer.cursor, message: this.composer.message(), chips: this.composer.chips.map((c) => c.path), pending: this.composer.chips.filter((c) => c.pending).length, chipImages: this.composer.chips.map((c) => homeRel(c.path, appHome())), chipSizes: this.composer.chips.map((c) => c.size), recoveries: this.composer.recoveries.map(({ id, status, kind, provider, label, text, images }) => ({ id, status, kind, provider, label, text, images: images.map((im) => im.path) })), focused: this.composer.focused, context: this.composer.context(), history: this.composer.history ? this.composer.history.i : null },
-      delegationRuns: (this.delegation?.runs ?? []).map(({ id, ts, provider, label, status, progress, result, error, sessionId, terminal, dialog, waiting, sessionClosed }) => ({ id, ts, provider, label, status, progress, result, error, sessionId, terminal, dialog, waiting, sessionClosed, ...(sessionId ? { session: this.delegation.sessionState(sessionId) } : {}) })),
+      delegationRuns: (this.delegation?.runs ?? []).map(({ id, ts, provider, label, status, progress, result, error, sessionId, anchorItemId, terminal, dialog, waiting, sessionClosed }) => ({ id, ts, provider, label, status, progress, result, error, sessionId, anchorItemId, terminal, dialog, waiting, sessionClosed, ...(sessionId ? { session: this.delegation.sessionState(sessionId) } : {}) })),
+      delegationScope: this.delegation ? { ready: this.delegation.scopeReady, sessionFile: this.delegation.primarySessionFile } : null,
       lastPeek: this.lastPeek ?? null,
       menu: m ? { kind: m.kind, query: m.query, start: m.start ?? null, sel: m.sel, top: m.top ?? 0, count: m.items.length,
         items: m.items.slice(0, 12).map((x) => (typeof x === "string" ? x : x.kind === "provider" ? x.label : x.name)) } : null,
