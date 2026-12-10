@@ -49,19 +49,32 @@ export function slashItems(commands, query) {
     .map((x) => x.c);
 }
 
-// The leading @ menu combines new-task targets with workspace file references.
-// Providers are filtered and relevance-ranked by their IDs and display names,
+// The leading @ menu combines new-task provider targets and existing
+// Chat-scoped Delegated Sessions with workspace file references. Targets are
+// filtered and relevance-ranked by provider, display label and `#n` number,
 // then placed ahead of the host-ranked file results unchanged.
-export function mentionItems(providers, files, query, currentProvider = null, labelFor = defaultProviderLabel) {
+export function mentionItems(targets, files, query, currentProvider = null, labelFor = defaultProviderLabel) {
   const seen = new Set();
-  const targets = (providers ?? []).map((provider, i) => {
-    if (typeof provider !== "string" || !provider || seen.has(provider)) return null;
-    seen.add(provider);
-    const display = labelFor(provider);
-    const relevance = Math.max(rank(provider, query), rank(display, query));
-    return relevance > 0 ? { item: { kind: "provider", provider, label: display, current: provider === currentProvider }, relevance, i } : null;
+  const list = (targets ?? []).map((target, i) => {
+    const item = normalizeTarget(target, labelFor);
+    if (!item) return null;
+    item.current = item.kind === "provider" && item.provider === currentProvider;
+    const key = item.kind === "session" ? `session:${item.id}` : `provider:${item.provider}`;
+    if (seen.has(key)) return null;
+    seen.add(key);
+    const relevance = Math.max(rank(item.provider, query), rank(item.label, query), rank(`${item.provider} ${item.label}`, query));
+    return relevance > 0 ? { item, relevance, i } : null;
   }).filter(Boolean).sort((a, b) => b.relevance - a.relevance || a.i - b.i).map((x) => x.item);
-  return [...targets, ...(files ?? [])];
+  return [...list, ...(files ?? [])];
+}
+
+function normalizeTarget(target, labelFor) {
+  if (typeof target === "string") return target ? { kind: "provider", provider: target, label: labelFor(target) } : null;
+  if (!target?.provider) return null;
+  if (target.kind === "session") {
+    return { kind: "session", id: target.id, provider: target.provider, label: target.label ?? `${target.provider} #${target.ordinal ?? 1}` };
+  }
+  return { kind: "provider", provider: target.provider, label: target.label ?? labelFor(target.provider) };
 }
 
 function defaultProviderLabel(provider) {
@@ -105,6 +118,10 @@ export function menuView(menu, t, o) {
       row = row.child(icon("sparkles", 12).text_color(t.accent))
         .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(`New task · ${it.label ?? it.provider}`))
         .when(it.current, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child("current provider")));
+    } else if (menu.kind === "mentions" && it?.kind === "session") {
+      row = row.child(icon("bot", 12).text_color(t.accent))
+        .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(it.label ?? it.provider))
+        .child(div().flex_none().text_size(10.5).text_color(t.dim).child("Delegated Session"));
     } else {
       const slash = it.lastIndexOf("/");
       row = row.child(icon("file-text", 12).text_color(t.dim))
@@ -114,7 +131,7 @@ export function menuView(menu, t, o) {
     return row;
   });
   const more = menu.items.length > ROWS ? ` · ${start + 1}–${start + list.length} of ${menu.items.length}` : "";
-  const hint = menu.kind === "mentions" ? "↑↓ choose · Enter new task / insert file · Tab complete · Esc close"
+  const hint = menu.kind === "mentions" ? "↑↓ choose · Enter route / insert file · Tab complete · Esc close"
     : "↑↓ choose · Enter " + (menu.kind === "slash" && !menu.skillsOnly ? "run" : "insert") + (menu.skillsOnly ? "" : " · Tab complete") + " · Esc close";
   const footer = h_flex().px(10).pt(4).gap(10).text_size(10.5).text_color(t.dim)
     .child(div().flex_1().child(`${plural(menu.items.length, menu.kind === "files" ? "file" : menu.kind === "mentions" ? "result" : menu.skillsOnly ? "skill" : "command")}${more}`))

@@ -177,3 +177,20 @@ test("Delegation Run results and failures stay folded until their card is expand
   assert.equal(allNodes(expanded).some((node) => node._id === "delegation-stop-run-b"), false,
     "a failed run cannot be stopped");
 });
+
+test("a Delegated Session card closes the whole session once and hides Close after it", () => {
+  const t = { border: "#ddd", surface: "#fff", muted: "#777", foreground: "#111", dim: "#999", working: "#0a0", hover: "#eee", ansi1: "#f00", ansi2: "#0a0" };
+  const closed = [];
+  const cx = { stop_propagation() {} };
+  const run = { id: "run-c", sessionId: "s-1", provider: "codex", label: "codex #1", text: "Inspect", status: "completed", result: "Done" };
+  const context = (target) => ({ t, expanded: new Set(), toggle() {}, stopDelegation() {}, closeDelegation: (id, eventCx) => closed.push([id, eventCx]) });
+  const element = renderDelegation({ id: run.id, kind: "delegation", run }, context(run));
+  const close = allNodes(element).find((node) => node._id === "delegation-close-s-1");
+  assert.ok(close?.onClick, "an open Delegated Session card offers Close on every run");
+  close.onClick({}, cx);
+  assert.deepEqual(closed, [["s-1", cx]], "Close targets the Delegated Session, not one run");
+
+  const closedCard = renderDelegation({ id: run.id, kind: "delegation", run: { ...run, sessionClosed: true } }, context(run));
+  assert.equal(allNodes(closedCard).some((node) => node._id === "delegation-close-s-1"), false,
+    "a closed session no longer offers Close");
+});

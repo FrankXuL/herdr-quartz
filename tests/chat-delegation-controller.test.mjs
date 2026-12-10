@@ -39,16 +39,18 @@ test("dispatch creates numbered Delegation Runs and sends only their prompts and
   assert.deepEqual([first.label, second.label, third.label], ["codex #1", "codex #2", "claude #1"]);
   assert.deepEqual([first.ts, second.ts, third.ts], [100, 101, 102]);
   assert.notEqual(first.id, second.id);
-  assert.deepEqual(sent, [
-    { text: "Review this patch", images: ["/tmp/patch.png"] },
-    { text: "Check the edge case", images: [] },
-    { text: "Explain the API", images: [] },
+  assert.deepEqual(sent.map(({ text, images, mode }) => ({ text, images, mode })), [
+    { text: "Review this patch", images: ["/tmp/patch.png"], mode: "auto" },
+    { text: "Check the edge case", images: [], mode: "auto" },
+    { text: "Explain the API", images: [], mode: "auto" },
   ]);
-  assert.deepEqual(started.map(({ id, provider, label }) => ({ id, provider, label })), [
-    { id: first.id, provider: "codex", label: "codex #1" },
-    { id: second.id, provider: "codex", label: "codex #2" },
-    { id: third.id, provider: "claude", label: "claude #1" },
+  assert.deepEqual(started.map(({ provider, label }) => ({ provider, label })), [
+    { provider: "codex", label: "codex #1" },
+    { provider: "codex", label: "codex #2" },
+    { provider: "claude", label: "claude #1" },
   ]);
+  assert.deepEqual([first.sessionId, second.sessionId, third.sessionId], started.map(({ id }) => id),
+    "each new Delegated Session gets its own warm host, and each Delegation Run names it");
   assert.deepEqual(controller.runs, [first, second, third]);
   assert.deepEqual(controller.runs.map(({ status }) => status), ["running", "running", "running"]);
 });
@@ -221,7 +223,7 @@ test("a rejected host start or send rejects dispatch and records a failed Delega
   await assert.rejects(sendFailure.dispatch({ provider: "codex", text: "Retry", images: [] }), /prompt rejected/);
   assert.equal(sendFailure.runs[0].status, "failed");
   assert.equal(sendFailure.runs[0].error, "prompt rejected");
-  assert.equal(failedLinkCloses, 1, "a rejected send releases its client link");
+  assert.equal(failedLinkCloses, 0, "a rejected send keeps the warm Delegated Session for a retry");
 });
 
 test("close disconnects active Delegation Run clients without stopping their warm hosts", async () => {
@@ -246,7 +248,7 @@ test("close disconnects active Delegation Run clients without stopping their war
   assert.deepEqual([first.status, second.status], ["running", "running"]);
 });
 
-test("terminal updates for a Delegation Run release the client only after send acceptance settles", async () => {
+test("a completed Delegation Run keeps its warm session client until the Chat closes", async () => {
   const acknowledgement = deferred();
   const sendStarted = deferred();
   let update;
@@ -271,9 +273,11 @@ test("terminal updates for a Delegation Run release the client only after send a
   const run = await dispatch;
 
   assert.equal(run.status, "completed");
-  assert.equal(closed, 1, "a completed run releases its client link once");
-  controller.close();
-  assert.equal(closed, 1, "disposing after completion does not close the client twice");
+  assert.equal(closed, 0, "a finished run no longer tears the warm session down");
+  await controller.close();
+  assert.equal(closed, 1, "closing the parent Chat releases the warm client once");
+  await controller.close();
+  assert.equal(closed, 1, "disposing twice does not close the client twice");
 });
 
 test("controller close disconnects a Delegation Run client waiting for send acceptance and rejects future Delegation Runs", async () => {
@@ -328,7 +332,7 @@ test("controller close during startup closes the arriving Delegation Run client 
 
   const finished = await outcome;
   assert.match(finished.error.message, /closed/);
-  assert.equal(controller.runs[0].status, "failed");
+  assert.equal(controller.runs[0].status, "stopped", "a Chat close during startup is a stop, not a failed task");
   assert.deepEqual({ sends, closed }, { sends: 0, closed: 1 });
 });
 
@@ -358,3 +362,203 @@ function deferred() {
   const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
   return { promise, resolve, reject };
 }
+
+function warmHost() {
+  const host = {
+    sent: [], starts: 0, stops: 0, shuts: 0, closes: 0,
+    async send(payload) { host.sent.push(payload); },
+    async stop() { host.stops++; },
+    async shutdown() { host.shuts++; },
+    close() { host.closes++; },
+  };
+  return host;
+}
+
+test("openSessions and targets list only this Chat's unclosed Delegated Sessions", async () => {
+  const started = [];
+  const controller = new DelegationController({
+    installedProviders: async () => ["claude", "codex"],
+    startHost: async (session) => { started.push(session); return warmHost(); },
+  });
+
+  const first = await controller.dispatch({ provider: "codex", text: "One", images: [] });
+  await controller.dispatch({ provider: "claude", text: "Two", images: [] });
+  await controller.dispatch({ provider: "codex", text: "Three", images: [] });
+
+  assert.deepEqual(controller.openSessions().map(({ provider, label }) => ({ provider, label })), [
+    { provider: "claude", label: "claude #1" },
+    { provider: "codex", label: "codex #1" },
+    { provider: "codex", label: "codex #2" },
+  ], "existing Delegated Sessions are ordered by provider then number");
+
+  const targets = await controller.targets();
+  assert.deepEqual(targets.map((target) => target.kind === "session" ? `session:${target.label}` : `provider:${target.provider}`), [
+    "session:claude #1", "session:codex #1", "session:codex #2", "provider:claude", "provider:codex",
+  ], "the @ menu lists existing Delegated Sessions alongside new providers");
+
+  await controller.closeSession(first.sessionId);
+  assert.deepEqual(controller.openSessions().map(({ label }) => label), ["claude #1", "codex #2"],
+    "a closed Delegated Session leaves the @ target list");
+  assert.equal(started.length, 3);
+});
+
+test("two Chat-scoped controllers never see each other's Delegated Sessions", async () => {
+  const make = () => new DelegationController({
+    installedProviders: async () => ["codex"],
+    startHost: async () => warmHost(),
+  });
+  const chatA = make();
+  const chatB = make();
+
+  const a = await chatA.dispatch({ provider: "codex", text: "A only", images: [] });
+  const b = await chatB.dispatch({ provider: "codex", text: "B only", images: [] });
+
+  assert.notEqual(a.sessionId, b.sessionId, "the same provider number in two Chats is two different Delegated Sessions");
+  assert.deepEqual(chatA.openSessions().map(({ id }) => id), [a.sessionId]);
+  assert.deepEqual(chatB.openSessions().map(({ id }) => id), [b.sessionId]);
+  const bTargets = await chatB.targets();
+  assert.equal(bTargets.some((target) => target.kind === "session" && target.id === a.sessionId), false,
+    "another tab's Delegated Session can never be addressed from this Chat");
+});
+
+test("dispatching to an existing Delegated Session reuses its warm host and appends a new card", async () => {
+  const hosts = [];
+  let time = 10;
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    now: () => time++,
+    startHost: async () => { const host = warmHost(); hosts.push(host); return host; },
+  });
+
+  const first = await controller.dispatch({ provider: "codex", text: "Plan the work", images: [] });
+  const second = await controller.dispatch({ sessionId: first.sessionId, text: "Now do it", images: [], mode: "auto" });
+
+  assert.equal(hosts.length, 1, "the second run reuses the warm Delegated Session host");
+  assert.equal(second.sessionId, first.sessionId);
+  assert.equal(second.label, first.label, "the new card bears the same Delegated Session label");
+  assert.deepEqual(controller.runs.map(({ sessionId, label }) => ({ sessionId, label })), [
+    { sessionId: first.sessionId, label: "codex #1" },
+    { sessionId: first.sessionId, label: "codex #1" },
+  ], "both Delegation Runs stay in the parent timeline under one session");
+  assert.equal(second.ts > first.ts, true, "the new card is appended later in time");
+
+  const third = await controller.dispatch({ provider: "codex", text: "A separate task", images: [] });
+  assert.equal(hosts.length, 2, "a new provider target still starts its own Delegated Session");
+  assert.equal(third.label, "codex #2");
+  assert.notEqual(third.sessionId, first.sessionId);
+});
+
+test("dispatching to a running Delegated Session carries Enter steer and Alt+Enter followUp modes", async () => {
+  const sent = [];
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    startHost: async () => ({
+      async send(payload) { sent.push(payload); },
+      async stop() {}, async shutdown() {}, close() {},
+    }),
+  });
+
+  const first = await controller.dispatch({ provider: "codex", text: "First", images: [] });
+  await controller.dispatch({ sessionId: first.sessionId, text: "Steer this", images: [], mode: "auto" });
+  await controller.dispatch({ sessionId: first.sessionId, text: "Follow up", images: [], mode: "followUp" });
+
+  assert.deepEqual(sent.map(({ text, mode }) => ({ text, mode })), [
+    { text: "First", mode: "auto" },
+    { text: "Steer this", mode: "auto" },
+    { text: "Follow up", mode: "followUp" },
+  ], "queue semantics are forwarded to the host unchanged");
+});
+
+test("an explicit Close shuts the warm host down but keeps completed snapshots in the timeline", async () => {
+  const hosts = [];
+  let update;
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    startHost: async ({ onUpdate }) => {
+      update = onUpdate;
+      const host = warmHost();
+      hosts.push(host);
+      return host;
+    },
+  });
+
+  const run = await controller.dispatch({ provider: "codex", text: "Review the diff", images: [] });
+  update({ status: "completed", result: "Reviewed" });
+  assert.equal(run.status, "completed");
+
+  assert.equal(await controller.closeSession(run.sessionId), true);
+  assert.equal(hosts[0].shuts, 1, "Close gracefully shuts the background host down");
+  assert.equal(controller.openSessions().length, 0, "the closed session leaves the @ list");
+  assert.deepEqual(controller.runs.map(({ id, status, result, sessionClosed }) => ({ id, status, result, sessionClosed })), [
+    { id: run.id, status: "completed", result: "Reviewed", sessionClosed: true },
+  ], "the completed Delegation Run snapshot stays in the parent timeline");
+
+  await assert.rejects(controller.dispatch({ sessionId: run.sessionId, text: "Again", images: [] }), /closed/);
+  assert.equal(await controller.closeSession(run.sessionId), false, "closing twice is a no-op");
+  assert.equal(hosts[0].shuts, 1);
+});
+
+test("closing the parent Chat gracefully stops every non-promoted Delegated Session host", async () => {
+  const hosts = [];
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex", "claude"],
+    startHost: async () => { const host = warmHost(); hosts.push(host); return host; },
+  });
+  const codex = await controller.dispatch({ provider: "codex", text: "One", images: [] });
+  await controller.dispatch({ provider: "claude", text: "Two", images: [] });
+  await controller.dispatch({ provider: "codex", text: "Three", images: [] });
+  controller.markPromoted(codex.sessionId); // #5 detaches a promoted session
+
+  await controller.close();
+  assert.deepEqual(hosts.map(({ shuts }) => shuts), [0, 1, 1],
+    "a promoted Delegated Session survives the parent Chat close; the rest shut down once");
+  await controller.close();
+  assert.deepEqual(hosts.map(({ shuts }) => shuts), [0, 1, 1], "closing the Chat is idempotent");
+});
+
+test("closing the parent Chat while a session starts shuts the arriving host down without sending", async () => {
+  const start = deferred();
+  const hosts = [];
+  let sends = 0;
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    startHost: () => start.promise.then(() => {
+      const host = warmHost();
+      host.send = async () => { sends++; };
+      hosts.push(host);
+      return host;
+    }),
+  });
+  const outcome = controller.dispatch({ provider: "codex", text: "Do not send", images: [] })
+    .then((run) => ({ run }), (error) => ({ error }));
+  const closing = controller.close();
+  start.resolve();
+  await closing;
+
+  const finished = await outcome;
+  assert.equal(finished.error.name, "AbortError");
+  assert.deepEqual({ sends, shuts: hosts.map(({ shuts }) => shuts) }, { sends: 0, shuts: [1] },
+    "a host that arrived after the Chat closed is shut down, never sent to");
+  assert.equal(controller.runs[0].sessionClosed, true);
+});
+
+test("concurrent follow-ups to one starting Delegated Session share a single host start", async () => {
+  const start = deferred();
+  let starts = 0;
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    startHost: () => {
+      starts++;
+      return start.promise.then(() => warmHost());
+    },
+  });
+  const first = controller.dispatch({ provider: "codex", text: "First", images: [] });
+  const second = controller.dispatch({ sessionId: controller.runs[0].sessionId, text: "Second", images: [], mode: "followUp" });
+  start.resolve();
+  const [a, b] = await Promise.all([first, second]);
+
+  assert.equal(starts, 1, "one Delegated Session starts one warm host even under concurrent dispatch");
+  assert.equal(a.sessionId, b.sessionId);
+  assert.equal(controller.runs.length, 2);
+});
+

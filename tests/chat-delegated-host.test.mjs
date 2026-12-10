@@ -539,8 +539,11 @@ test("the real delegation controller settles dispatch on adapter acceptance and 
   assert.equal(run.value.status, "running");
   assert.equal(runtime.link.closed, false, "the accepted run keeps its event channel while active");
 
-  controller.close();
-  assert.equal(runtime.link.closed, true, "closing the controller closes the real adapter's Connection socket");
+  const closing = controller.close();
+  await until(() => request(runtime.link, "shutdown"), "the graceful shutdown request");
+  runtime.link.respond(request(runtime.link, "shutdown").id);
+  await closing;
+  assert.equal(runtime.link.closed, true, "closing the controller gracefully ends the delegated host client");
 });
 
 test("a provider assistant error overrides a generic host error after acceptance", async () => {
@@ -724,5 +727,51 @@ test("a rejected abort can be retried without losing the delegated run", async (
   runtime.link.respond(secondAbort.id, { aborted: true });
   assert.deepEqual(await secondStop, { aborted: true });
   assert.equal(runtime.link.sent.filter((record) => record.t === "req" && record.op === "abort").length, 2);
+  host.close();
+});
+
+test("a queued follow-up ignores the previous run's output until its own turn starts", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+
+  const sending1 = host.send({ runId: "run-1", text: "first" });
+  await until(() => request(runtime.link, "send", 0), "the first send");
+  runtime.link.push([
+    { t: "res", id: request(runtime.link, "send", 0).id, ok: true, data: { disposition: "started" } },
+    { t: "patch", seq: 1, state: { phase: "working" }, upsert: [
+      { id: "u1", kind: "user", text: "first", source: "composer", ts: 1 },
+      { id: "a1", kind: "assistant", text: "first answer", streaming: true, ts: 2 },
+    ] },
+  ]);
+  assert.deepEqual(await sending1, { disposition: "started" });
+
+  const sending2 = host.send({ runId: "run-2", text: "follow up", mode: "followUp" });
+  await until(() => request(runtime.link, "send", 1), "the queued follow-up send");
+  runtime.link.respond(request(runtime.link, "send", 1).id, { disposition: "queued" });
+  assert.deepEqual(await sending2, { disposition: "queued" });
+
+  runtime.link.patch(2, { phase: "working" }, [
+    { id: "a1", kind: "assistant", text: "first answer", streaming: false, ts: 3 },
+  ]);
+  runtime.link.patch(3, { phase: "idle" }, []);
+  await until(() => updates.some(([id, update]) => id === "run-1" && (update.status === "completed" || update.status === "failed")), "run 1 to finish");
+
+  const beforeOwnTurn = updates.filter(([id]) => id === "run-2");
+  assert.equal(beforeOwnTurn.some(([, update]) => update.status === "running"), false,
+    "the previous run's output must not start a queued follow-up");
+  assert.equal(beforeOwnTurn.some(([, update]) => update.status === "completed"), false,
+    "the previous run's turn must not complete a queued follow-up");
+
+  runtime.link.patch(4, { phase: "working" }, [
+    { id: "u2", kind: "user", text: "follow up", source: "composer", ts: 4 },
+    { id: "a2", kind: "assistant", text: "follow up answer", streaming: true, ts: 5 },
+  ]);
+  runtime.link.patch(5, { phase: "idle" }, [
+    { id: "a2", kind: "assistant", text: "follow up answer", streaming: false, ts: 6 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === "run-2" && update.status === "completed"), "run 2 to finish on its own turn");
+  const finished = updates.find(([id, update]) => id === "run-2" && update.status === "completed");
+  assert.match(String(finished[1].result), /follow up answer/);
   host.close();
 });

@@ -16,6 +16,7 @@ async function readJson(path) {
 
 const DELEGATION_START_MS = 15000;
 const DELEGATION_SEND_MS = 90000;
+const DELEGATION_SHUTDOWN_MS = 8000;
 
 function deferred() {
   let resolve, reject;
@@ -76,7 +77,13 @@ function runError(run, stateError, fallback) {
   return run.assistantError || (typeof stateError === "string" && stateError.trim() ? stateError : null) || run.lastError || fallback;
 }
 
-/** #2 only disconnects this client; parent Chat close cleans up its host in #3 per ADR-0001. */
+/**
+ * One warm Delegated Session host. It carries N Delegation Runs: a dispatch
+ * while the host is busy is steered (`mode: "auto"`) or queued after the turn
+ * (`mode: "followUp"`), and each run card settles on the host transition that
+ * ends its turn. `close()` disconnects this client only; `shutdown()` asks the
+ * host to end itself (ADR-0001: the adapter owns host lifecycle).
+ */
 class DelegatedHost {
   constructor({ cx, connection, onUpdate }) {
     this.cx = cx;
@@ -85,7 +92,15 @@ class DelegatedHost {
     this.store = new Store();
     this.closed = false;
     this.stopRequested = false;
-    this.run = null;
+    this.stopPromise = null;
+    this.shutdownRequested = false;
+    this.shutdownPromise = null;
+    this.runs = [];
+    this.lastBusy = false;
+  }
+
+  #emit(run, update) {
+    this.onUpdate?.(update, run.runId);
   }
 
   record(rec) {
@@ -96,58 +111,85 @@ class DelegatedHost {
         this.connection.resync();
         return;
       }
-    } else if (rec.t === "bye" && this.run && !this.run.terminal) {
-      if (this.run.accepted) this.finish("stopped", null);
-      else this.rejectSend(this.run, new Error("The delegated host exited before accepting the prompt"));
+    } else if (rec.t === "bye") {
+      for (const run of this.runs) {
+        if (run.terminal) continue;
+        if (run.accepted) this.finish(run, "stopped", null);
+        else this.rejectSend(run, new Error("The delegated host exited before accepting the prompt"));
+      }
       return;
     }
     if (rec.t !== "snapshot" && rec.t !== "patch") return;
 
-    const run = this.run;
-    if (!run || run.terminal || !run.baseIds) return;
     const upserts = rec.t === "snapshot" ? rec.items ?? [] : rec.upsert ?? [];
-    for (const item of upserts) {
-      if (!run.baseIds.has(item.id) && isPromptItem(item, run)) run.promptIds.add(item.id);
-    }
-    if (rec.t === "snapshot") {
-      const ids = new Set(this.store.items.map((item) => item.id));
-      for (const id of run.promptIds) {
-        if (!run.accepted && !ids.has(id)) {
-          this.rejectSend(run, new Error("The delegated agent returned the prompt without accepting it"));
-          break;
+    const removes = rec.t === "patch" ? rec.remove ?? [] : [];
+    const ids = rec.t === "snapshot" ? new Set(this.store.items.map((item) => item.id)) : null;
+    const phase = this.store.state.phase;
+    const busy = phase === "working" || phase === "compacting";
+    const becameBusy = busy && !this.lastBusy;
+
+    for (const run of this.runs) {
+      if (run.terminal || !run.baseIds) continue;
+      for (const item of upserts) {
+        if (!run.baseIds.has(item.id) && isPromptItem(item, run)) run.promptIds.add(item.id);
+      }
+      // A queued follow-up starts when its own prompt echo appears or when the
+      // host begins the next turn; only then may new output accept it.
+      if (run.queued && (run.promptIds.size > 0 || becameBusy)) {
+        run.queued = false;
+        run.started = true;
+      }
+      if (!run.accepted) {
+        for (const id of removes) {
+          if (run.promptIds.has(id)) {
+            this.rejectSend(run, new Error("The delegated agent returned the prompt without accepting it"));
+            break;
+          }
+        }
+        if (!run.rejection && ids) {
+          for (const id of run.promptIds) {
+            if (!ids.has(id)) {
+              this.rejectSend(run, new Error("The delegated agent returned the prompt without accepting it"));
+              break;
+            }
+          }
         }
       }
     }
-    for (const id of rec.t === "patch" ? rec.remove ?? [] : []) {
-      if (!run.accepted && run.promptIds.has(id)) {
-        this.rejectSend(run, new Error("The delegated agent returned the prompt without accepting it"));
-        break;
+
+    // New provider output is the wire-level evidence that the oldest pending
+    // dispatch was taken; the host echoes the user prompt before this, so only
+    // non-prompt output counts. Error-only assistant rows must not accept.
+    let acceptNext = true;
+    for (const run of this.runs) {
+      if (run.terminal || !run.baseIds) continue;
+      for (const item of upserts) {
+        if (run.baseIds.has(item.id)) continue;
+        if (item.kind === "notice" && item.level === "error") run.lastError = item.text || "The delegated agent reported an error";
+        if (item.kind === "assistant" && item.stopReason === "error") {
+          const detail = typeof item.error === "string" && item.error.trim() ? item.error.trim() : null;
+          if (detail) run.assistantError = detail;
+          run.lastError = detail || run.lastError || "The delegated agent failed during its turn";
+        }
+      }
+      if (acceptNext && !run.accepted && !run.queued && !run.rejection && upserts.some((item) => !run.baseIds.has(item.id) && isProviderOutput(item))) {
+        this.acceptPending(run);
+        acceptNext = false;
       }
     }
-    if (run.terminal || run.rejection) return;
-    for (const item of upserts) {
-      if (run.baseIds.has(item.id)) continue;
-      if (item.kind === "notice" && item.level === "error") run.lastError = item.text || "The delegated agent reported an error";
-      if (item.kind === "assistant" && item.stopReason === "error") {
-        const detail = typeof item.error === "string" && item.error.trim() ? item.error.trim() : null;
-        if (detail) run.assistantError = detail;
-        run.lastError = detail || run.lastError || "The delegated agent failed during its turn";
-      }
-      // The host's initial composer row and `working` phase are optimistic. A
-      // user echo is not enough either: Antigravity emits it before session/prompt.
-      // New provider output is the first wire-level evidence that a pending send
-      // was accepted; error-only assistant rows must not turn a rejection into one.
-      if (isProviderOutput(item)) this.acceptPending(run);
-    }
+
+    this.lastBusy = busy;
     this.maybeFinish(beforePhase);
-    if (run.completionPending && run.accepted) this.queueFinish(run);
-    if (run.accepted && !run.terminal) this.updateProgress(run);
+    for (const run of this.runs) {
+      if (run.completionPending && run.accepted) this.queueFinish(run);
+      if (run.accepted && !run.terminal) this.updateProgress(run);
+    }
   }
 
   rejectSend(run, error) {
     if (run.terminal) return;
     if (run.accepted) {
-      if (!this.closed) this.finish("failed", run.assistantError || message(error));
+      if (!this.closed) this.finish(run, "failed", run.assistantError || message(error));
       return;
     }
     run.rejection ??= error instanceof Error ? error : new Error(String(error));
@@ -156,52 +198,68 @@ class DelegatedHost {
   }
 
   maybeFinish(beforePhase) {
-    const run = this.run;
-    if (!run || run.terminal || this.stopRequested || run.rejection) return;
     const phase = this.store.state.phase;
     const busy = phase === "working" || phase === "compacting";
-    if (busy) run.sawWorking = true;
+    for (const run of this.runs) {
+      // A queued follow-up has not started yet: the current turn is not its own.
+      if (!run.terminal && !run.rejection && !run.queued && busy) run.sawWorking = true;
+    }
     if (phase === "error" || this.store.state.error) {
-      const error = runError(run, this.store.state.error, "The delegated agent failed to start");
-      if (run.accepted) this.finish("failed", error);
-      else this.rejectSend(run, new Error(error));
+      for (const run of this.runs) {
+        if (run.terminal || run.rejection) continue;
+        const error = runError(run, this.store.state.error, "The delegated agent failed to start");
+        if (run.accepted) this.finish(run, "failed", error);
+        else this.rejectSend(run, new Error(error));
+      }
       return;
     }
     if (phase === "exited") {
-      const error = runError(run, null, "The delegated agent exited before completing its turn");
-      if (run.accepted) this.finish("failed", error);
-      else this.rejectSend(run, new Error(runError(run, null, "The delegated agent exited before accepting the prompt")));
+      for (const run of this.runs) {
+        if (run.terminal || run.rejection) continue;
+        if (run.accepted) this.finish(run, "failed", runError(run, null, "The delegated agent exited before completing its turn"));
+        else this.rejectSend(run, new Error(runError(run, null, "The delegated agent exited before accepting the prompt")));
+      }
       return;
     }
-    if (!busy && run.sawWorking && (phase === "idle" || beforePhase === "working" || beforePhase === "compacting")) {
-      run.completionPending = true;
-      if (run.accepted) this.queueFinish(run);
-      else this.rejectSend(run, new Error(runError(run, null, "The delegated agent ended its turn before confirming the prompt")));
+    if (busy || this.stopRequested) return;
+    if (phase === "idle" || beforePhase === "working" || beforePhase === "compacting") {
+      for (const run of this.runs) {
+        if (run.terminal || run.rejection || run.queued) continue;
+        if (run.accepted) {
+          if (run.sawWorking && !run.completionPending) {
+            run.completionPending = true;
+            this.queueFinish(run);
+          }
+        } else if (run.sawWorking && run.promptIds.size > 0) {
+          this.rejectSend(run, new Error(runError(run, null, "The delegated agent ended its turn before confirming the prompt")));
+        }
+      }
     }
   }
 
-  async send({ text, images = [] }) {
+  async send({ runId, text, images = [], mode = "auto" }) {
     if (this.closed) throw new NotTaken("delegated host client is closed");
-    if (this.run) throw new Error("This delegated chat already has a run");
+    if (this.shutdownRequested) throw new NotTaken("delegated host is shutting down");
     text = String(text ?? "");
     images = Array.isArray(images) ? images.map(String) : [];
     if (!text.trim() && !images.length) throw new Error("Nothing to send");
     const acceptance = deferred();
     acceptance.promise.catch(() => {});
-    const run = this.run = {
-      baseIds: null, promptIds: new Set(),
-      text, images,
-      accepted: false, sawWorking: false, completionPending: false,
+    const run = {
+      runId, baseIds: null, promptIds: new Set(),
+      text, images, mode,
+      accepted: false, started: false, queued: false, sawWorking: false, completionPending: false,
       rejection: null, terminal: false, acceptance,
       lastError: null, assistantError: null, lastProgress: null, finishQueued: false,
     };
+    this.runs.push(run);
     const copies = [];
     try {
       for (const path of images) {
         const attached = await this.connection.req("attach_image", { path }, { timeout: 30000 });
         if (typeof attached.path !== "string" || !attached.path) throw new Error(`Could not attach image ${path}`);
         copies.push(attached.path);
-        if (this.stopRequested) {
+        if (run.terminal) {
           await this.detachUnused(copies);
           return { disposition: "stopped" };
         }
@@ -209,9 +267,10 @@ class DelegatedHost {
       // Ignore host activity while images attach. Only items new relative to this
       // send boundary can confirm that this prompt was accepted.
       run.baseIds = new Set(this.store.items.map((item) => item.id));
-      const data = await this.connection.req("send", { text, images: copies }, { timeout: DELEGATION_SEND_MS });
+      const data = await this.connection.req("send", { text, images: copies, mode }, { timeout: DELEGATION_SEND_MS });
       if (run.rejection) throw run.rejection;
       if (data.disposition === "pending") {
+        run.started = true;
         await run.acceptance.promise;
         return data;
       }
@@ -224,10 +283,10 @@ class DelegatedHost {
         throw error instanceof NotTaken ? error : run.rejection;
       }
       if (run.accepted) {
-        if (!run.terminal) this.finish("failed", run.assistantError || message(error));
+        if (!run.terminal) this.finish(run, "failed", run.assistantError || message(error));
         return { disposition: "pending" };
       }
-      if (this.stopRequested) await this.detachUnused(copies);
+      if (run.terminal) await this.detachUnused(copies);
       throw error;
     }
   }
@@ -236,10 +295,16 @@ class DelegatedHost {
     if (run.terminal) return;
     if (disposition === "handled") {
       run.accepted = true;
+      run.started = true;
       run.acceptance.resolve();
-      this.finish("completed", null);
+      this.finish(run, "completed", null);
       return;
     }
+    if (disposition === "queued") {
+      run.queued = true;
+      return;
+    }
+    run.started = true;
     this.acceptPending(run);
     if (run.completionPending) this.queueFinish(run);
     else if (run.accepted && !run.terminal) this.updateProgress(run);
@@ -248,6 +313,8 @@ class DelegatedHost {
   acceptPending(run) {
     if (run.terminal || run.accepted || run.rejection) return;
     run.accepted = true;
+    run.started = true;
+    run.queued = false;
     this.publishRunning(run);
     run.acceptance.resolve();
     if (run.completionPending) this.queueFinish(run);
@@ -256,14 +323,14 @@ class DelegatedHost {
   publishRunning(run) {
     const progress = progressOf(this.store) || "Working";
     run.lastProgress = progress;
-    this.onUpdate?.({ status: "running", progress });
+    this.#emit(run, { status: "running", progress });
   }
 
   updateProgress(run, fallback = null) {
     const progress = progressOf(this.store) || fallback || "Working";
     if (run.lastProgress === progress) return;
     run.lastProgress = progress;
-    this.onUpdate?.({ progress });
+    this.#emit(run, { progress });
   }
 
   queueFinish(run) {
@@ -272,22 +339,60 @@ class DelegatedHost {
     this.cx.spawn(async (cx) => {
       await cx.sleep(50);
       run.finishQueued = false;
-      if (this.closed || run.terminal || !run.accepted || !run.completionPending || this.stopRequested) return;
+      if (this.closed || run.terminal || !run.accepted || !run.completionPending) return;
       if (run.lastError) {
-        this.finish("failed", run.assistantError || run.lastError);
+        this.finish(run, "failed", run.assistantError || run.lastError);
         return;
       }
       const final = [...this.store.items].reverse().find((item) => item.kind === "assistant" && !item.streaming);
-      this.finish("completed", final?.text ?? null);
+      this.finish(run, "completed", final?.text ?? null);
     });
   }
 
-  finish(status, value) {
-    const run = this.run;
-    if (!run || run.terminal) return;
+  finish(run, status, value) {
+    if (run.terminal) return;
     run.terminal = true;
-    if (status === "failed") this.onUpdate?.({ status, error: value ?? "The delegated agent failed" });
-    else this.onUpdate?.({ status, result: value });
+    if (status === "failed") this.#emit(run, { status, error: value ?? "The delegated agent failed" });
+    else this.#emit(run, { status, result: value });
+  }
+
+  async stop() {
+    if (this.stopPromise) return this.stopPromise;
+    this.stopRequested = true;
+    this.stopPromise = this.connection.req("abort", {}, { timeout: 30000 }).then((result) => {
+      for (const run of this.runs) {
+        if (run.terminal) continue;
+        if (run.accepted) this.finish(run, "stopped", null);
+        else {
+          run.terminal = true;
+          run.acceptance.resolve(); // the pending send returns its ACK; the controller records Stopped
+        }
+      }
+      return result;
+    }).finally(() => {
+      this.stopRequested = false;
+      this.stopPromise = null;
+    });
+    return this.stopPromise;
+  }
+
+  // Ask the host to end itself. The adapter wrapper then waits for its terminal
+  // and falls back to `hc kill`; this only ends the client side.
+  shutdown() {
+    if (this.shutdownPromise) return this.shutdownPromise;
+    this.shutdownPromise = (async () => {
+      this.shutdownRequested = true;
+      for (const run of this.runs) {
+        if (run.terminal) continue;
+        if (run.accepted) this.finish(run, "stopped", null);
+        else this.rejectSend(run, new NotTaken("delegated host is shutting down"));
+      }
+      try {
+        await this.connection.req("shutdown", {}, { timeout: 5000 });
+      } catch {}
+      this.close();
+    })();
+    return this.shutdownPromise;
   }
 
   async detachUnused(paths) {
@@ -298,41 +403,24 @@ class DelegatedHost {
     }
   }
 
-  async stop() {
-    if (this.stopPromise) return this.stopPromise;
-    this.stopRequested = true;
-    this.stopPromise = this.connection.req("abort", {}, { timeout: 30000 }).then((result) => {
-      if (this.run && !this.run.terminal) {
-        if (this.run.accepted) this.finish("stopped", null);
-        else {
-          this.run.terminal = true;
-          this.run.acceptance.resolve(); // The controller records Stopped after this ACK.
-        }
-      }
-      return result;
-    }).catch((error) => {
-      this.stopRequested = false;
-      this.stopPromise = null;
-      throw error;
-    });
-    return this.stopPromise;
-  }
-
   connectionChanged() {
-    const run = this.run;
-    if (!run || run.terminal || this.stopRequested) return;
-    if (this.connection.status === "reconnecting" && !run.accepted) this.rejectSend(run, new Error("The delegated host disconnected before accepting the prompt"));
-    else if (this.connection.status === "stopped" && run.accepted) this.finish("stopped", null);
-    else if (this.connection.status === "failed" && run.accepted) this.finish("failed", this.connection.error || "The delegated host failed");
-    else if (this.connection.status === "stopped" || this.connection.status === "failed") {
-      this.rejectSend(run, new Error(this.connection.error || "The delegated host stopped before accepting the prompt"));
+    for (const run of this.runs) {
+      if (run.terminal || this.stopRequested) continue;
+      if (this.connection.status === "reconnecting" && !run.accepted) this.rejectSend(run, new Error("The delegated host disconnected before accepting the prompt"));
+      else if (this.connection.status === "stopped" && run.accepted) this.finish(run, "stopped", null);
+      else if (this.connection.status === "failed" && run.accepted) this.finish(run, "failed", this.connection.error || "The delegated host failed");
+      else if (this.connection.status === "stopped" || this.connection.status === "failed") {
+        this.rejectSend(run, new Error(this.connection.error || "The delegated host stopped before accepting the prompt"));
+      }
     }
   }
 
   close() {
     if (this.closed) return;
     this.closed = true;
-    if (this.run && !this.run.terminal) this.rejectSend(this.run, new NotTaken("delegated host client is closed"));
+    for (const run of this.runs) {
+      if (!run.terminal) this.rejectSend(run, new NotTaken("delegated host client is closed"));
+    }
     this.connection.close();
   }
 }
@@ -417,10 +505,23 @@ export function delegationAdapter({ cx, cwd, parentTerminal }) {
           if (!stopWaiting) throw new Error("delegated host connection timed out");
         })(),
       ]);
+      // Graceful close (ADR-0001): ask the host to end, wait for its terminal,
+      // and only then fall back to `hc kill <terminal>`.
+      const shutdown = async () => {
+        await host.shutdown().catch(() => {});
+        const deadline = Date.now() + DELEGATION_SHUTDOWN_MS;
+        while (Date.now() < deadline && terminals().some((t) => t.address === terminal && t.state === "live")) {
+          await cx.sleep(100);
+        }
+        if (terminals().some((t) => t.address === terminal && t.state === "live")) {
+          await hc(["kill", terminal]).catch(() => {});
+        }
+      };
       return {
         send: (payload) => host.send(payload),
         stop: () => host.stop(),
         close: () => host.close(),
+        shutdown,
       };
     } catch (error) {
       host.close();

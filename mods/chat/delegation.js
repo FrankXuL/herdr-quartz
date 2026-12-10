@@ -21,67 +21,168 @@ function deferred() {
   return { promise, resolve };
 }
 
+// One Delegated Session per provider target, kept warm while the parent Chat
+// lives. A session owns the adapter host and the ordered Delegation Runs
+// dispatched into it; runs stay in the parent timeline after the session closes
+// so completed snapshots survive an explicit Close.
 export class DelegationController {
-  constructor({ installedProviders, startHost, now = Date.now, onChange = () => {} }) {
+  constructor({ installedProviders, startHost, now = Date.now, onChange = () => {}, shutdownTimeout = 5000 }) {
     this.installedProviders = installedProviders;
     this.startHost = startHost;
     this.now = now;
     this.onChange = onChange;
+    this.shutdownTimeout = shutdownTimeout;
     this.runs = [];
+    this.runById = new Map();
+    this.sessions = new Map();
+    this.sessionOrder = [];
     this.nextByProvider = new Map();
-    this.entries = new Map();
     this.closed = false;
+    this.closePromise = null;
   }
 
   async providers() {
     return await this.installedProviders();
   }
 
-  async dispatch({ provider, text, images = [] }) {
-    if (this.closed) throw new Error("Delegation controller is closed");
+  // Open (unclosed) Delegated Sessions created in this Chat, ordered by
+  // provider then sequential number. Other Chats own their own controller, so
+  // this list can never leak sessions from another tab.
+  openSessions() {
+    return this.sessionOrder
+      .filter((session) => session.status === "open" && !session.promoted)
+      .map(({ id, provider, ordinal, label }) => ({ id, provider, ordinal, label }))
+      .sort((a, b) => a.provider.localeCompare(b.provider) || a.ordinal - b.ordinal);
+  }
+
+  // The leading `@` targets: existing Delegated Sessions first, then installed
+  // providers that each start a new one.
+  async targets() {
+    const sessions = this.openSessions().map(({ id, provider, label }) => ({ kind: "session", id, provider, label }));
+    const providers = (await this.providers()).map((provider) => ({ kind: "provider", provider }));
+    return [...sessions, ...providers];
+  }
+
+  session(id) {
+    const session = this.sessions.get(id);
+    return session && session.status === "open" ? { id: session.id, provider: session.provider, ordinal: session.ordinal, label: session.label } : null;
+  }
+
+  #newSession(provider) {
     const ordinal = (this.nextByProvider.get(provider) ?? 0) + 1;
     this.nextByProvider.set(provider, ordinal);
+    const id = `s-${randomUUID().replace(/-/g, "").slice(0, 8)}`;
+    const label = `${provider} #${ordinal}`;
+    const session = {
+      id, provider, ordinal, label,
+      status: "open", promoted: false,
+      host: null, starting: null, runIds: [],
+    };
+    this.sessions.set(id, session);
+    this.sessionOrder.push(session);
+    return session;
+  }
+
+  #hostFor(session) {
+    if (session.host) return Promise.resolve(session.host);
+    if (session.starting) return session.starting;
+    if (this.closed) return Promise.reject(new Error("Delegation controller is closed"));
+    const starting = session.starting = (async () => {
+      const host = await this.startHost({
+        id: session.id,
+        provider: session.provider,
+        label: session.label,
+        onUpdate: (update, runId) => this.#applyUpdate(session, update, runId),
+      });
+      if (session.starting === starting) session.starting = null;
+      if (this.closed || session.status !== "open") {
+        await this.#shutdownHost(host);
+        throw abortError("The Delegated Session closed before the task was sent");
+      }
+      session.host = host;
+      return host;
+    })().catch((error) => {
+      if (session.starting === starting) session.starting = null;
+      throw error;
+    });
+    return starting;
+  }
+
+  // Dispatch a Delegation Run: to a new Delegated Session (`provider`) or to an
+  // existing one (`sessionId`). Enter sends `mode: "auto"` (steer while the
+  // session runs); Alt+Enter sends `mode: "followUp"` (queued after this turn).
+  async dispatch({ provider, sessionId, target, text, images = [], mode = "auto" }) {
+    if (this.closed) throw new Error("Delegation controller is closed");
+    const requested = target ?? (sessionId ? { kind: "session", id: sessionId } : { kind: "provider", provider });
+    let session;
+    if (requested.kind === "session") {
+      session = this.sessions.get(requested.id ?? requested.sessionId);
+      if (!session) throw new Error(`Unknown Delegated Session: ${requested.id ?? requested.sessionId}`);
+      if (session.status !== "open") throw abortError("The Delegated Session is closed");
+    } else {
+      if (!requested.provider) throw new Error("A new task needs a provider");
+      session = this.#newSession(requested.provider);
+    }
+
     const ts = this.now();
     const id = `c-${randomUUID().replace(/-/g, "").slice(0, 8)}`;
-    const label = `${provider} #${ordinal}`;
-    const run = { id, ts, provider, label, text, status: "starting", progress: null, result: null, error: null };
+    const run = {
+      id, ts, sessionId: session.id, provider: session.provider, label: session.label,
+      text, images, mode, status: "starting", progress: null, result: null, error: null,
+      stopRequested: false, stopPromise: null,
+    };
     this.runs.push(run);
+    this.runById.set(id, run);
+    session.runIds.push(id);
     this.onChange(this.runs);
-    const ready = deferred();
-    const entry = { run, host: null, hostStarted: false, ready, stopRequested: false, stopPromise: null, pendingOps: 1, dispatchPending: true, closed: false };
-    this.entries.set(id, entry);
 
     try {
-      const host = await this.startHost({ id, provider, label, onUpdate: (update) => this.#update(entry, update) });
-      entry.hostStarted = true;
-      entry.host = host;
-      ready.resolve();
-      if (this.closed) throw new Error("Delegation controller is closed");
-      if (entry.stopRequested) {
-        await this.stopEntry(entry);
+      const host = await this.#hostFor(session);
+      if (run.stopRequested) {
+        await this.#stopRun(session, run);
         throw abortError("Delegation stopped before sending");
       }
-      await host.send({ text, images });
-      this.#settleDispatch(entry);
+      const data = await host.send({ runId: id, text, images, mode });
       if (run.status === "starting") {
-        run.status = "running";
-        this.onChange(this.runs);
+        this.#setStatus(run, data?.disposition === "queued" ? "starting" : "running");
       }
       return run;
     } catch (error) {
-      ready.resolve();
-      this.#settleDispatch(entry);
-      if (entry.stopRequested && !entry.hostStarted) {
-        this.#update(entry, { status: "stopped" });
+      if (error?.name === "AbortError") {
+        // A user Stop or a closed Chat before the prompt was sent: never a failure card.
+        this.#setStatus(run, "stopped");
+        throw error;
+      }
+      if (run.stopRequested) {
+        this.#setStatus(run, "stopped");
         throw abortError("Delegation stopped while the host was starting");
       }
-      this.#update(entry, { status: "failed", error });
+      this.#updateRun(run, { status: "failed", error });
       throw error;
     }
   }
 
-  #update(entry, update = {}) {
-    const { run } = entry;
+  #latestRun(session) {
+    for (let i = session.runIds.length - 1; i >= 0; i--) {
+      const run = this.runById.get(session.runIds[i]);
+      if (run && !TERMINAL.has(run.status)) return run;
+    }
+    return null;
+  }
+
+  #applyUpdate(session, update = {}, runId = null) {
+    const run = runId ? this.runById.get(runId) : this.#latestRun(session);
+    if (!run) return;
+    this.#updateRun(run, update);
+  }
+
+  #setStatus(run, status) {
+    if (TERMINAL.has(run.status) || run.status === status) return;
+    run.status = status;
+    this.onChange(this.runs);
+  }
+
+  #updateRun(run, update = {}) {
     if (TERMINAL.has(run.status)) return;
     let changed = false;
     if (Object.hasOwn(update, "progress")) {
@@ -101,59 +202,87 @@ export class DelegationController {
       run.status = status;
       changed = true;
     }
+    if (update.hostSeen) run.hostSeen = true;
     if (changed) this.onChange(this.runs);
-    this.#maybeClose(entry);
-  }
-
-  #settleDispatch(entry) {
-    if (!entry.dispatchPending) return;
-    entry.dispatchPending = false;
-    entry.pendingOps--;
-    this.#maybeClose(entry);
-  }
-
-  #maybeClose(entry) {
-    if (entry.closed || !entry.host) return;
-    if (!this.closed && (entry.pendingOps > 0 || !TERMINAL.has(entry.run.status))) return;
-    entry.closed = true;
-    const host = entry.host;
-    entry.host = null;
-    host.close();
   }
 
   async stop(id) {
-    const entry = this.entries.get(id);
-    if (!entry || TERMINAL.has(entry.run.status)) return false;
-    entry.stopRequested = true;
-    if (!entry.host) await entry.ready.promise;
-    const host = entry.host;
-    if (!host) return entry.run.status === "stopped";
-    return this.stopEntry(entry);
+    const run = this.runById.get(id);
+    if (!run || TERMINAL.has(run.status)) return false;
+    const session = this.sessions.get(run.sessionId);
+    if (!session) return false;
+    run.stopRequested = true;
+    if (!session.host) return true; // dispatch settles it once the host arrives
+    return this.#stopRun(session, run);
   }
 
-  stopEntry(entry) {
-    if (TERMINAL.has(entry.run.status)) return Promise.resolve(false);
-    if (entry.stopPromise) return entry.stopPromise;
-    entry.pendingOps++;
-    entry.stopPromise = (async () => {
+  // Stop the running turn of a Delegated Session: its host aborts and every
+  // pending run of that session records Stopped. The warm host stays alive.
+  #stopRun(session, run) {
+    if (run.stopPromise) return run.stopPromise;
+    run.stopPromise = (async () => {
       try {
-        await entry.host.stop();
-        if (!TERMINAL.has(entry.run.status)) this.#update(entry, { status: "stopped" });
+        await session.host.stop();
+        for (const id of session.runIds) {
+          const pending = this.runById.get(id);
+          if (pending && !TERMINAL.has(pending.status)) this.#setStatus(pending, "stopped");
+        }
         return true;
       } finally {
-        entry.pendingOps--;
-        this.#maybeClose(entry);
+        run.stopPromise = null;
       }
-    })().catch((error) => {
-      entry.stopPromise = null;
-      throw error;
-    });
-    return entry.stopPromise;
+    })();
+    return run.stopPromise;
   }
 
+  // The card's Close: shut this Delegated Session's host down, drop it from the
+  // `@` list, and keep its Delegation Run snapshots in the timeline.
+  async closeSession(id) {
+    const session = this.sessions.get(id);
+    if (!session || session.status !== "open") return false;
+    await this.#shutdownSession(session);
+    this.onChange(this.runs);
+    return true;
+  }
+
+  // Reserved for #5: a promoted session becomes an independent tab and is
+  // detached from the parent Chat's close cleanup.
+  markPromoted(id) {
+    const session = this.sessions.get(id);
+    if (session) session.promoted = true;
+    return Boolean(session);
+  }
+
+  async #shutdownSession(session) {
+    if (session.status === "closed") return;
+    session.status = "closed";
+    const starting = session.starting;
+    if (starting) await starting.catch(() => {});
+    const host = session.host;
+    session.host = null;
+    if (host) await this.#shutdownHost(host);
+    for (const id of session.runIds) {
+      const run = this.runById.get(id);
+      if (!run) continue;
+      run.sessionClosed = true;
+      if (!TERMINAL.has(run.status)) this.#setStatus(run, "stopped");
+    }
+  }
+
+  async #shutdownHost(host) {
+    try {
+      if (typeof host.shutdown === "function") await host.shutdown();
+      else await host.close?.();
+    } catch {}
+  }
+
+  // Closing the parent Chat gracefully stops every non-promoted Delegated
+  // Session it derived, while completed snapshots stay in `runs`.
   close() {
-    if (this.closed) return;
+    if (this.closed) return this.closePromise ?? Promise.resolve();
     this.closed = true;
-    for (const entry of this.entries.values()) this.#maybeClose(entry);
+    const sessions = this.sessionOrder.filter((session) => session.status === "open" && !session.promoted);
+    this.closePromise = Promise.all(sessions.map((session) => this.#shutdownSession(session))).then(() => undefined);
+    return this.closePromise;
   }
 }

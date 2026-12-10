@@ -71,14 +71,41 @@ export function rank(name, q) {
 // (`/skill:diagnose`), so the value reads as typed; the pill shows its name.
 export const skillToken = (s) => ({ id: `skill:${s.command}`, text: `/${s.command}`, label: s.name });
 
-// A leading @provider is a route for a new delegated task. Its text keeps the
-// target stable in a recovered draft; the rendered pill makes that routing visible.
+// A leading @target is a route for a Delegated Task: a new one for a provider,
+// or an existing Chat-scoped Delegated Session (`@codex #1`). Its text keeps
+// the target stable in a recovered draft; the rendered pill makes that routing
+// visible.
 function providerDisplayName(provider, label) {
   const display = typeof label === "string" ? label.replace(/^(?:New task|Failed new task|Saved draft) · /, "") : "";
   return display || provider.replace(/[-_]/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
-export const delegationToken = (provider, label) => ({ id: `delegation:${provider}`, text: `@${provider}`, label: providerDisplayName(provider, label) });
+function normalizeTarget(target, label = null) {
+  if (typeof target === "string") return { kind: "provider", provider: target, label };
+  if (!target) return null;
+  const provider = target.provider ?? "";
+  if (target.kind === "session" || target.sessionId) {
+    const sessionId = target.sessionId ?? target.id;
+    if (!sessionId) return null;
+    const sessionLabel = target.label ?? provider;
+    return { kind: "session", sessionId, provider, label: sessionLabel };
+  }
+  if (!provider) return null;
+  return { kind: "provider", provider, label: target.label ?? null };
+}
+
+function delegationText(target) {
+  return target.kind === "session" ? `@${target.label}` : `@${target.provider}`;
+}
+
+export function delegationToken(target, label = null) {
+  const t = normalizeTarget(target, label);
+  if (!t) return null;
+  if (t.kind === "session") {
+    return { id: `delegation:session:${t.sessionId}`, text: delegationText(t), label: t.label, kind: "session", provider: t.provider };
+  }
+  return { id: `delegation:${t.provider}`, text: delegationText(t), label: providerDisplayName(t.provider, t.label), kind: "provider", provider: t.provider };
+}
 
 // An image chip's thumbnail: a fixed box, so the composer keeps its height while the image loads.
 const THUMB = { w: 64, h: 48 };
@@ -129,11 +156,12 @@ export class Composer {
 
   // The text, with its skill commands as pills. Routing is restored only by
   // callers that explicitly carry the target into the new value.
-  set(text, { provider = null, label = null } = {}) {
+  set(text, target = {}) {
     const tokens = this.skillSpans(text);
-    const targetText = provider ? `@${provider}` : "";
-    if (provider && text.startsWith(targetText) && (text.length === targetText.length || /\s/.test(text[targetText.length] ?? ""))) {
-      tokens.push({ range: { start: 0, end: provider.length + 1 }, token: delegationToken(provider, label) });
+    const token = delegationToken(target);
+    const targetText = token?.text ?? null;
+    if (token && text.startsWith(targetText) && (text.length === targetText.length || /\s/.test(text[targetText.length] ?? ""))) {
+      tokens.push({ range: { start: 0, end: targetText.length }, token });
       tokens.sort((a, b) => a.range.start - b.range.start);
     }
     this.ta.set_value(tokens.length ? { text, tokens } : text);
@@ -163,7 +191,13 @@ export class Composer {
 
   delegationTarget() {
     const pill = this.delegationPill();
-    return pill ? { provider: pill.token.id.slice("delegation:".length), label: pill.token.label } : null;
+    if (!pill) return null;
+    const id = pill.token.id.slice("delegation:".length);
+    if (id.startsWith("session:")) {
+      const provider = String(pill.token.text ?? "").replace(/^@/, "").split(/\s+/)[0];
+      return { kind: "session", sessionId: id.slice("session:".length), provider, label: pill.token.label ?? provider };
+    }
+    return { kind: "provider", provider: id, label: pill.token.label ?? id };
   }
 
   // When text is inserted before a routed prefix, keep its visible @provider
@@ -231,7 +265,7 @@ export class Composer {
   }
 
   restoreDraft(draft) {
-    this.set(draft.text ?? "", { provider: draft.provider, label: draft.label });
+    this.set(draft.text ?? "", { kind: draft.kind, provider: draft.provider, label: draft.label, sessionId: draft.sessionId });
     this.chips = (draft.images ?? []).map((im) => {
       im.size ??= null;
       im.label ??= baseName(im.path);
@@ -313,17 +347,21 @@ export class Composer {
     this.menu = null;
   }
 
-  // A provider picked at the start: one removable target pill, then a space.
-  insertDelegation(provider, label) {
+  // A target picked at the start: one removable target pill, then a space.
+  // `target` is a menu entry (`{kind, provider, label, id}`) or a bare
+  // provider string; an existing Delegated Session keeps its `#n` label.
+  insertDelegation(target, label) {
+    const token = delegationToken(target, label);
+    if (!token) return;
     const m = this.menu;
     const start = m?.start ?? 0;
     const end = start + 1 + (m?.query?.length ?? 0);
     const hasFollowingSpace = /\s/.test(this.value[end] ?? "");
     this.ta.set_selected_range({ start, end });
-    this.ta.replace_with_token(delegationToken(provider, label));
+    this.ta.replace_with_token(token);
     if (!hasFollowingSpace) this.ta.replace(" ");
     this.value = this.ta.value();
-    this.cursor = start + provider.length + 2;
+    this.cursor = start + token.text.length + 1;
     this.ta.set_selected_range({ start: this.cursor, end: this.cursor });
     this.menu = null;
   }
@@ -488,10 +526,12 @@ export class Composer {
   pillEl(tok, t) {
     if (tok.token.id.startsWith("skill:")) return skillPillEl(tok, t);
     if (!tok.token.id.startsWith("delegation:")) return null;
+    const session = tok.token.id.startsWith("delegation:session:");
     const h = Math.max(18, Math.min(22, Math.round(tok.line_height) - 2));
+    const label = session ? tok.token.label ?? tok.token.text.replace(/^@/, "") : `New task · ${tok.token.label ?? tok.token.id.slice("delegation:".length)}`;
     return h_flex().id("delegation-pill").h(h).px(6).gap(5).items_center().rounded(5).text_size(11.5).font_medium()
       .bg(alpha(t.accent, tok.selected ? 0.3 : 0.18)).text_color(t.accent)
-      .child(icon("sparkles", 11)).child(`New task · ${tok.token.label ?? tok.token.id.slice("delegation:".length)}`)
+      .child(icon(session ? "bot" : "sparkles", 11)).child(label)
       .child(div().id("delegation-pill-remove").cursor_pointer().rounded(3).hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => { cx.stop_propagation(); this.removeDelegation(); cx.notify(); }).child(icon("x", 9)));
   }

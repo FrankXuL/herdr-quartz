@@ -960,7 +960,7 @@ export default class HerdrChat extends View {
     // A leading provider pill sends a separate delegated task. It never enters
     // the primary agent's queue or transcript.
     if (this.composer.delegationTarget()) {
-      if (this.delegation) return this.sendDelegation(cx);
+      if (this.delegation) return this.sendDelegation(cx, mode);
       // A child/peek view can never route a pill. Preserve its visible text as
       // an ordinary prompt if a stale or externally restored pill reaches it.
       this.composer.demoteDelegation();
@@ -1007,13 +1007,17 @@ export default class HerdrChat extends View {
     });
   }
 
-  sendDelegation(cx) {
+  // `mode`: "auto" (Enter: steers or queues a new task) or "followUp" (Alt+Enter:
+  // after this run). A leading target pill dispatches to a Delegated Session.
+  sendDelegation(cx, mode = "auto") {
     if (!this.delegation) return;
     const draft = this.composer.draft();
     const text = draft.message.replace(/\s+$/, "");
     const images = draft.images.map((image) => image.path);
     if (!text.trim() && !images.length) return;
-    const payload = { provider: draft.provider, text, images };
+    const payload = draft.kind === "session"
+      ? { kind: "session", sessionId: draft.sessionId, provider: draft.provider, label: draft.label, text, images, mode }
+      : { kind: "provider", provider: draft.provider, label: draft.label, text, images, mode };
     this.editingQueued = null;
     const pendingDraft = this.composer.holdDraft(draft);
     this.composer.clear();
@@ -1030,10 +1034,10 @@ export default class HerdrChat extends View {
           releasePrimary = true;
         } else {
           // If the person has started another draft, keep both routes separate:
-          // a failed @provider pill must never be prepended to different work.
+          // a failed @target pill must never be prepended to different work.
           if (this.composer.hasDraft()) this.composer.addRecovery(draft, "failed");
           else this.composer.restoreDraft(draft);
-          this.flash(`New task · ${draft.label ?? draft.provider}: ${message(e)}`, cx);
+          this.flash(`${draft.kind === "session" ? "Session" : "New task"} · ${draft.label ?? draft.provider}: ${message(e)}`, cx);
         }
       } finally {
         this.composer.releaseDraft(pendingDraft);
@@ -1231,13 +1235,15 @@ export default class HerdrChat extends View {
     });
   }
 
+  // The leading `@` targets: open Delegated Sessions of this Chat first, then
+  // installed providers as new ones. Read fresh each time so a just-closed
+  // session disappears and a just-created one appears.
   delegationProviders() {
     if (!this.delegation) return Promise.resolve([]);
-    this.delegationProvidersPromise ??= this.delegation.providers().catch((e) => {
-      this.log(`delegation providers: ${message(e)}`);
+    return this.delegation.targets().catch((e) => {
+      this.log(`delegation targets: ${message(e)}`);
       return [];
     });
-    return this.delegationProvidersPromise;
   }
 
   // The slash commands: the host's (built-ins, then the agent's).
@@ -1259,7 +1265,10 @@ export default class HerdrChat extends View {
       this.composer.insertFile(it);
     } else if (m.kind === "mentions" && it?.kind === "provider") {
       if (!this.delegation) return;
-      this.composer.insertDelegation(it.provider, it.label);
+      this.composer.insertDelegation({ kind: "provider", provider: it.provider, label: it.label });
+    } else if (m.kind === "mentions" && it?.kind === "session") {
+      if (!this.delegation) return;
+      this.composer.insertDelegation({ kind: "session", id: it.id, provider: it.provider, label: it.label });
     } else if (it.source === "skill") { // a pill; the person goes on typing
       this.composer.insertSkill({ command: it.name, name: it.name.replace(/^skill:/, "") });
     } else if (complete || /^</.test(it.args ?? "")) { // required args: complete, let the person type them
@@ -1762,6 +1771,21 @@ export default class HerdrChat extends View {
         await this.delegation.stop(id);
       } catch (e) {
         this.flash(`Stop new task: ${message(e)}`, cx);
+      }
+      this.debug.mark();
+      cx.notify();
+    });
+  }
+
+  // The card's Close: gracefully end this Delegated Session's warm host, drop
+  // it from the `@` list, and keep its completed Delegation Run snapshots.
+  closeDelegation(sessionId, cx) {
+    if (!sessionId) return;
+    cx.spawn(async (cx) => {
+      try {
+        await this.delegation.closeSession(sessionId);
+      } catch (e) {
+        this.flash(`Close session: ${message(e)}`, cx);
       }
       this.debug.mark();
       cx.notify();
@@ -2635,6 +2659,7 @@ export default class HerdrChat extends View {
       setHover: (id, on, cx) => this.setHover(id, on, cx), svgHover: this.svgHover ?? null,
       setSvgHover: (key, on, cx) => this.setSvgHover(key, on, cx), groupOpen: (id) => this.groups.get(id),
       stopDelegation: (id, cx) => this.stopDelegation(id, cx),
+      closeDelegation: (id, cx) => this.closeDelegation(id, cx),
       groupAnim: (id) => this.groupAnims.get(id) ?? null, groupMeasured: (id, h, cx) => this.groupMeasured(id, h, cx),
       modelName: (m) => this.modelName(m), showCost: this.caps()?.cost !== false,
       children: this.children, color: (fg) => (fg?.startsWith("#") ? fg : theme()[fg] ?? null),

@@ -204,7 +204,7 @@ test("selecting a provider creates a removable inline target pill while payload 
   composer.insertDelegation("codex", "Codex");
   composer.set("@codex /skill:review @src/main.ts", { provider: "codex", label: "Codex" });
 
-  assert.deepEqual(composer.delegationTarget(), { provider: "codex", label: "Codex" });
+  assert.deepEqual(composer.delegationTarget(), { kind: "provider", provider: "codex", label: "Codex" });
   assert.deepEqual(composer.tokens().map((token) => token.token.id), ["delegation:codex", "skill:skill:review"]);
   assert.equal(composer.message(), "/skill:review @src/main.ts");
   const token = composer.tokens().find((item) => item.token.id === "delegation:codex");
@@ -291,8 +291,8 @@ test("composer view keeps Primary Stop for a target pill and uses its dismiss ca
 });
 
 test("a failed concurrent delegation keeps its real composer target, skill pill, and images in a separate draft", async () => {
-  assert.match(mainSource, /sendDelegation\(cx\)/, "delegation sends should have their own async path");
-  const sendDelegation = extractMethod(mainSource, "  sendDelegation(cx) {", { message: (error) => error?.message ?? String(error) });
+  assert.match(mainSource, /sendDelegation\(cx, mode/, "delegation sends should have their own async path and carry the queue mode");
+  const sendDelegation = extractMethod(mainSource, '  sendDelegation(cx, mode = "auto") {', { message: (error) => error?.message ?? String(error) });
   const called = [];
   const detached = [];
   const composer = makeComposer({ skills: [{ command: "skill:review", name: "Review" }] });
@@ -316,7 +316,7 @@ test("a failed concurrent delegation keeps its real composer target, skill pill,
   await sending;
   await cx.task;
 
-  assert.deepEqual(called, [{ provider: "claude", text: "/skill:review inspect @src/main.ts", images: [image.path] }]);
+  assert.deepEqual(called, [{ kind: "provider", provider: "claude", label: "Claude", text: "/skill:review inspect @src/main.ts", images: [image.path], mode: "auto" }]);
   assert.equal(composer.recoveries.length, 1, "a failed target must remain explicit when another draft exists");
   assert.equal(composer.recoveries[0].provider, "claude");
   assert.equal(composer.recoveries[0].label, "Claude");
@@ -329,7 +329,7 @@ test("a failed concurrent delegation keeps its real composer target, skill pill,
 });
 
 test("a failed dispatch after optimistic working restores the real target, skill pill, and image without detaching", async () => {
-  const sendDelegation = extractMethod(mainSource, "  sendDelegation(cx) {", { message: (error) => error?.message ?? String(error) });
+  const sendDelegation = extractMethod(mainSource, '  sendDelegation(cx, mode = "auto") {', { message: (error) => error?.message ?? String(error) });
   const attachImage = extractMethod(mainSource, "  attachImage(chip, cx) {");
   const composer = makeComposer({ skills: [{ command: "skill:review", name: "Review" }] });
   composer.set("@codex /skill:review inspect @src/main.ts", { provider: "codex", label: "Codex" });
@@ -385,7 +385,7 @@ test("a failed dispatch after optimistic working restores the real target, skill
 });
 
 test("a successful delegation releases attached primary copies and leaves a pending attach to its late callback", async () => {
-  const sendDelegation = extractMethod(mainSource, "  sendDelegation(cx) {", { message: (error) => error?.message ?? String(error) });
+  const sendDelegation = extractMethod(mainSource, '  sendDelegation(cx, mode = "auto") {', { message: (error) => error?.message ?? String(error) });
   const attachImage = extractMethod(mainSource, "  attachImage(chip, cx) {");
   const calls = [];
   const attached = { path: "/app/data/attached/ready.png", size: { w: 640, h: 480 }, pending: false };
@@ -434,7 +434,7 @@ test("a successful delegation releases attached primary copies and leaves a pend
 });
 
 test("successful delegation retains a primary image still owned by a separate recovery draft", async () => {
-  const sendDelegation = extractMethod(mainSource, "  sendDelegation(cx) {", { message: (error) => error?.message ?? String(error) });
+  const sendDelegation = extractMethod(mainSource, '  sendDelegation(cx, mode = "auto") {', { message: (error) => error?.message ?? String(error) });
   const composer = makeComposer();
   composer.set("@codex inspect", { provider: "codex", label: "Codex" });
   const image = composer.addChip("/app/data/attached/shared.png");
@@ -459,7 +459,7 @@ test("successful delegation retains a primary image still owned by a separate re
 });
 
 test("stopping while the delegated host starts releases ready images and lets late pending images self-release", async () => {
-  const sendDelegation = extractMethod(mainSource, "  sendDelegation(cx) {", { message: (error) => error?.message ?? String(error) });
+  const sendDelegation = extractMethod(mainSource, '  sendDelegation(cx, mode = "auto") {', { message: (error) => error?.message ?? String(error) });
   const attachImage = extractMethod(mainSource, "  attachImage(chip, cx) {");
   const composer = makeComposer();
   composer.set("@codex inspect", { provider: "codex", label: "Codex" });
@@ -633,4 +633,59 @@ test("the main composer installs provider choices without changing its normal se
   assert.match(mainSource, /this\.send\(cx\);/);
   assert.match(mainSource, /keyName\("followUp", null\)/);
   assert.match(mainSource, /this\.delegation\?\.runs/);
+});
+
+test("the @ menu filters existing Delegated Sessions alongside new providers", () => {
+  const { mentionItems } = new Function(
+    "div", "v_flex", "h_flex", "InputState", "Input", "icon", "plural", "uiScale", "rank", "PLATFORM",
+    `${moduleBody(menusSource)}\nreturn { mentionItems };`,
+  )({}, {}, {}, {}, {}, () => ({}), (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`, () => 1, loadComposerModule().rank, {});
+  const targets = [
+    { kind: "session", id: "s-1", provider: "codex", label: "codex #1" },
+    { kind: "session", id: "s-2", provider: "codex", label: "codex #2" },
+    { kind: "provider", provider: "codex" },
+    { kind: "provider", provider: "claude" },
+  ];
+  const ids = (items) => items.map((item) => (typeof item === "string" ? item : `${item.kind}:${item.id ?? item.provider}`));
+
+  assert.deepEqual(ids(mentionItems(targets, ["src/main.ts"], "codex #1", null, (p) => p)), ["session:s-1", "src/main.ts"],
+    "typing a number narrows the existing sessions; file results stay available below them");
+  assert.deepEqual(ids(mentionItems(targets, [], "co", null, (p) => p)), ["session:s-1", "session:s-2", "provider:codex"],
+    "existing sessions and the matching new provider share one ranked list");
+});
+
+test("picking an existing Delegated Session inserts @codex #1 and dispatches with its session id", async () => {
+  const composer = makeComposer();
+  composer.set("@co");
+  composer.menu = { kind: "mentions", query: "co", start: 0 };
+  composer.insertDelegation({ kind: "session", id: "s-1", provider: "codex", label: "codex #1" });
+
+  assert.equal(composer.value, "@codex #1 ");
+  assert.deepEqual(composer.delegationTarget(), { kind: "session", sessionId: "s-1", provider: "codex", label: "codex #1" });
+  composer.set("@codex #1 inspect this", { kind: "session", sessionId: "s-1", provider: "codex", label: "codex #1" });
+  assert.equal(composer.message(), "inspect this", "the session pill is never part of the prompt");
+  const token = composer.tokens().find((item) => item.token.id === "delegation:session:s-1");
+  const pill = composer.pillEl({ token: token.token, line_height: 20, selected: false }, { accent: "accent", hover: "hover" });
+  const text = visit(pill).flatMap((node) => node.childNodes.filter((child) => typeof child === "string"));
+  assert.ok(text.includes("codex #1"), "the pill shows the same Delegated Session label");
+  assert.equal(text.some((value) => String(value).startsWith("New task")), false);
+
+  const sendDelegation = extractMethod(mainSource, '  sendDelegation(cx, mode = "auto") {', { message: (error) => error?.message ?? String(error) });
+  const called = [];
+  const cx = { spawn(fn) { this.task = fn(this); }, notify() {} };
+  const main = {
+    composer,
+    timeline: { toBottom() {} },
+    delegation: { dispatch(payload) { called.push(payload); return Promise.resolve({ status: "running" }); } },
+    req() { return Promise.resolve({}); },
+    flash() {},
+    debug: { mark() {} },
+  };
+  sendDelegation.call(main, cx, "followUp");
+  await cx.task;
+
+  assert.deepEqual(called, [{
+    kind: "session", sessionId: "s-1", provider: "codex", label: "codex #1",
+    text: "inspect this", images: [], mode: "followUp",
+  }], "an Alt+Enter send to an existing session forwards followUp and keeps its session id");
 });
