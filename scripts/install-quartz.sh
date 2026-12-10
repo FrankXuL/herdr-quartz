@@ -9,7 +9,7 @@ set -eu
 
 APP="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-NEW="wb-projects wb-tools wb-titlebar wb-tabs wb-search wb-commands wb-explorer wb-git wb-history wb-agents wb-pane wb-session-restore wb-links usage-meter"
+NEW="wb-projects wb-tools wb-titlebar wb-tabs wb-search wb-omnisearch wb-commands wb-explorer wb-git wb-history wb-agents wb-pane wb-session-restore wb-links usage-meter"
 SHARED="ide-explorer ide-editor ide-editor-menu ide-changes ide-fileops ide-outline ide-branches ide-worktrees ide-spaces"
 
 usage() {
