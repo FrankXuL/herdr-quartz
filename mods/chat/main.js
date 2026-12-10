@@ -1236,8 +1236,9 @@ export default class HerdrChat extends View {
   }
 
   // The leading `@` targets: open Delegated Sessions of this Chat first, then
-  // installed providers as new ones. Read fresh each time so a just-closed
-  // session disappears and a just-created one appears.
+  // installed providers as new ones. Sessions are read fresh so a just-closed
+  // one disappears and a just-created one appears; the controller caches the
+  // installed-provider lookup itself.
   delegationProviders() {
     if (!this.delegation) return Promise.resolve([]);
     return this.delegation.targets().catch((e) => {
@@ -2457,7 +2458,7 @@ export default class HerdrChat extends View {
       hasOlder: this.store.hasOlder, held: this.store.held, loadingOlder: this.loadingOlder || Boolean(this.olderWanted),
       expanded: [...this.expanded], full: [...this.full.keys()],
       sticky: this.timeline.sticky, top: Math.round(this.timeline.top), viewH: this.timeline.viewH, scale: uiScale(), rowsAt: this.timeline.rowsAt(), shown: this.timeline.shown,
-      composer: { text: this.composer.value, pills: this.composer.tokens().map((x) => ({ ...x.range, id: x.token.id, label: x.token.label ?? null })), cursor: this.composer.cursor, message: this.composer.message(), chips: this.composer.chips.map((c) => c.path), pending: this.composer.chips.filter((c) => c.pending).length, chipImages: this.composer.chips.map((c) => homeRel(c.path, appHome())), chipSizes: this.composer.chips.map((c) => c.size), recoveries: this.composer.recoveries.map(({ id, kind, provider, label, text, images }) => ({ id, kind, provider, label, text, images: images.map((im) => im.path) })), focused: this.composer.focused, context: this.composer.context(), history: this.composer.history ? this.composer.history.i : null },
+      composer: { text: this.composer.value, pills: this.composer.tokens().map((x) => ({ ...x.range, id: x.token.id, label: x.token.label ?? null })), cursor: this.composer.cursor, message: this.composer.message(), chips: this.composer.chips.map((c) => c.path), pending: this.composer.chips.filter((c) => c.pending).length, chipImages: this.composer.chips.map((c) => homeRel(c.path, appHome())), chipSizes: this.composer.chips.map((c) => c.size), recoveries: this.composer.recoveries.map(({ id, status, kind, provider, label, text, images }) => ({ id, status, kind, provider, label, text, images: images.map((im) => im.path) })), focused: this.composer.focused, context: this.composer.context(), history: this.composer.history ? this.composer.history.i : null },
       delegationRuns: (this.delegation?.runs ?? []).map(({ id, ts, provider, label, status, progress, result, error }) => ({ id, ts, provider, label, status, progress, result, error })),
       menu: m ? { kind: m.kind, query: m.query, start: m.start ?? null, sel: m.sel, top: m.top ?? 0, count: m.items.length,
         items: m.items.slice(0, 12).map((x) => (typeof x === "string" ? x : x.kind === "provider" ? x.label : x.name)) } : null,

@@ -78,11 +78,12 @@ function runError(run, stateError, fallback) {
 }
 
 /**
- * One warm Delegated Session host. It carries N Delegation Runs: a dispatch
- * while the host is busy is steered (`mode: "auto"`) or queued after the turn
- * (`mode: "followUp"`), and each run card settles on the host transition that
- * ends its turn. `close()` disconnects this client only; `shutdown()` asks the
- * host to end itself (ADR-0001: the adapter owns host lifecycle).
+ * One warm Delegated Session host. It carries N Delegation Runs: a message
+ * sent while the host is busy is steered (`mode: "auto"`) or queued after the
+ * turn (`mode: "followUp"`), and each Delegation Run settles on the host
+ * transition that ends its turn. `close()` disconnects this client only;
+ * `shutdown()` asks the host to end itself (ADR-0001: the adapter owns host
+ * lifecycle).
  */
 class DelegatedHost {
   constructor({ cx, connection, onUpdate }) {
@@ -158,8 +159,8 @@ class DelegatedHost {
     }
 
     // New provider output is the wire-level evidence that the oldest pending
-    // dispatch was taken; the host echoes the user prompt before this, so only
-    // non-prompt output counts. Error-only assistant rows must not accept.
+    // Delegation Run was taken; the host echoes the user prompt before this, so
+    // only non-prompt output counts. Error-only assistant rows must not accept.
     let acceptNext = true;
     for (const run of this.runs) {
       if (run.terminal || !run.baseIds) continue;
@@ -344,7 +345,8 @@ class DelegatedHost {
         this.finish(run, "failed", run.assistantError || run.lastError);
         return;
       }
-      const final = [...this.store.items].reverse().find((item) => item.kind === "assistant" && !item.streaming);
+      const final = [...this.store.items].reverse()
+        .find((item) => item.kind === "assistant" && !item.streaming && !run.baseIds?.has(item.id));
       this.finish(run, "completed", final?.text ?? null);
     });
   }

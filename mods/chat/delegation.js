@@ -37,12 +37,20 @@ export class DelegationController {
     this.sessions = new Map();
     this.sessionOrder = [];
     this.nextByProvider = new Map();
+    this.providersPromise = null;
     this.closed = false;
     this.closePromise = null;
   }
 
+  // Installed providers are static for the process: cache the first successful
+  // lookup so `@` keystrokes never re-read config or probe agents; a failed
+  // lookup clears itself so the next keystroke retries.
   async providers() {
-    return await this.installedProviders();
+    this.providersPromise ??= this.installedProviders().catch((error) => {
+      this.providersPromise = null;
+      throw error;
+    });
+    return await this.providersPromise;
   }
 
   // Open (unclosed) Delegated Sessions created in this Chat, ordered by
@@ -151,15 +159,35 @@ export class DelegationController {
       if (error?.name === "AbortError") {
         // A user Stop or a closed Chat before the prompt was sent: never a failure card.
         this.#setStatus(run, "stopped");
+        this.#reapSessionWithoutHost(session);
         throw error;
       }
       if (run.stopRequested) {
         this.#setStatus(run, "stopped");
+        this.#reapSessionWithoutHost(session);
         throw abortError("Delegation stopped while the host was starting");
       }
       this.#updateRun(run, { status: "failed", error });
+      this.#reapSessionWithoutHost(session);
       throw error;
     }
+  }
+
+  // A brand-new Delegated Session that never got a warm host has nothing to
+  // continue: retire it instead of leaving a ghost in `@` and openSessions().
+  #reapSessionWithoutHost(session) {
+    if (!session || session.host || session.status !== "open") return;
+    const reusable = session.runIds.some((id) => {
+      const run = this.runById.get(id);
+      return run && (run.status === "running" || run.status === "completed");
+    });
+    if (reusable) return;
+    session.status = "closed";
+    for (const id of session.runIds) {
+      const run = this.runById.get(id);
+      if (run) run.sessionClosed = true;
+    }
+    this.onChange(this.runs);
   }
 
   #latestRun(session) {
@@ -202,7 +230,6 @@ export class DelegationController {
       run.status = status;
       changed = true;
     }
-    if (update.hostSeen) run.hostSeen = true;
     if (changed) this.onChange(this.runs);
   }
 

@@ -395,7 +395,7 @@ export function delegation(r, c) {
     .child(providerIcon(run.provider, 14))
     .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(t.foreground).child(label))
     .child(div().flex_none().text_size(11.5).text_color(statusColor).child(status))
-    .when(Boolean(run.sessionId) && !run.sessionClosed, (e) => e.child(h_flex().id(`delegation-close-${run.sessionId}`).flex_none().px(7).h(22).items_center().rounded(6)
+    .when(Boolean(run.sessionId) && !run.sessionClosed, (e) => e.child(h_flex().id(`delegation-close-${run.id}`).flex_none().px(7).h(22).items_center().rounded(6)
       .cursor_pointer().text_size(11.5).text_color(t.dim).hover((s) => s.bg(t.hover)).child("Close")
       .on_click((_e, cx) => { cx.stop_propagation(); c.closeDelegation?.(run.sessionId, cx); })))
     .when(active, (e) => e.child(h_flex().id(`delegation-stop-${run.id}`).flex_none().px(7).h(22).items_center().rounded(6)

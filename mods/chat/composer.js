@@ -71,10 +71,10 @@ export function rank(name, q) {
 // (`/skill:diagnose`), so the value reads as typed; the pill shows its name.
 export const skillToken = (s) => ({ id: `skill:${s.command}`, text: `/${s.command}`, label: s.name });
 
-// A leading @target is a route for a Delegated Task: a new one for a provider,
-// or an existing Chat-scoped Delegated Session (`@codex #1`). Its text keeps
-// the target stable in a recovered draft; the rendered pill makes that routing
-// visible.
+// A leading @target routes the message to a Delegated Session: a new one for a
+// provider, or an existing Chat-scoped Delegated Session (`@codex #1`). Its text
+// keeps the target stable in a recovered draft; the rendered pill makes that
+// routing visible.
 function providerDisplayName(provider, label) {
   const display = typeof label === "string" ? label.replace(/^(?:New task|Failed new task|Saved draft) · /, "") : "";
   return display || provider.replace(/[-_]/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
@@ -193,11 +193,11 @@ export class Composer {
     const pill = this.delegationPill();
     if (!pill) return null;
     const id = pill.token.id.slice("delegation:".length);
+    const provider = pill.token.provider;
     if (id.startsWith("session:")) {
-      const provider = String(pill.token.text ?? "").replace(/^@/, "").split(/\s+/)[0];
       return { kind: "session", sessionId: id.slice("session:".length), provider, label: pill.token.label ?? provider };
     }
-    return { kind: "provider", provider: id, label: pill.token.label ?? id };
+    return { kind: "provider", provider: provider ?? id, label: pill.token.label ?? id };
   }
 
   // When text is inserted before a routed prefix, keep its visible @provider
@@ -276,8 +276,10 @@ export class Composer {
     this.history = null;
   }
 
-  addRecovery(draft, kind = "failed") {
-    const recovery = { id: `delegation-recovery-${++this.nextRecovery}`, kind, ...draft };
+  // `status` is the recovery state ("failed" | "saved"); `draft.kind` keeps the
+  // routing target ("provider" | "session") so Restore still works.
+  addRecovery(draft, status = "failed") {
+    const recovery = { ...draft, id: `delegation-recovery-${++this.nextRecovery}`, status };
     this.recoveries.push(recovery);
     return recovery;
   }
@@ -435,6 +437,12 @@ export class Composer {
     const slash = /^\/([^\s]*)$/.exec(v);
     if (slash && !inPill(0)) return { kind: "slash", query: slash[1], start: 0 };
     const head = v.slice(0, this.cursor);
+    // A leading @ may name an existing Delegated Session (`@codex #1`): allow
+    // the single space before `#n`. Any later @ stays a file reference.
+    if (!this.delegationPill() && head.startsWith("@")) {
+      const lead = /^@([^\s@]*(?: +#\d*)?\s?)$/.exec(head);
+      if (lead) return { kind: "mentions", query: lead[1].replace(/\s+$/, ""), start: 0 };
+    }
     const mid = /(^|\s)\/([^\s/]*)$/.exec(head);
     if (mid) {
       const start = head.length - mid[2].length - 1;
@@ -494,13 +502,17 @@ export class Composer {
     if (PLATFORM.pasteChords.length) wrap = wrap.on_action("herdrchat_paste", (_e, cx) => this.pasteKey(cx));
     wrap = wrap.child(Textarea.new(this.ta).w_full().px(14).pt(12).pb(4).text_size(14).text_color(t.foreground).bg(alpha(t.background, 0))
       .token((tok, _cx) => this.pillEl(tok, t)));
-    const recoveries = this.recoveries.map((draft) => h_flex().id(draft.id).px(10).py(4).gap(8).items_center().rounded(7).bg(t.raised)
-      .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(draft.kind === "failed" ? t.blocked : t.dim)
-        .child(`${draft.kind === "failed" ? "Failed new task" : "Saved draft"} · ${draft.label ?? "Message draft"}`))
-      .child(div().id(`delegation-recovery-restore-${draft.id}`).flex_none().cursor_pointer().text_size(11).text_color(t.accent)
-        .on_click((_e, cx) => { cx.stop_propagation(); c.restoreRecovery?.(draft.id, cx); }).child("Restore"))
-      .child(div().id(`delegation-recovery-dismiss-${draft.id}`).flex_none().cursor_pointer().text_color(t.dim)
-        .on_click((_e, cx) => { cx.stop_propagation(); c.dismissRecovery?.(draft.id, cx); }).child(icon("x", 11))));
+    const recoveries = this.recoveries.map((draft) => {
+      const failed = draft.status === "failed";
+      const label = draft.label ?? draft.provider ?? "Message draft";
+      const text = !failed ? `Saved draft · ${label}` : draft.kind === "session" ? `Failed · ${label}` : `Failed new task · ${label}`;
+      return h_flex().id(draft.id).px(10).py(4).gap(8).items_center().rounded(7).bg(t.raised)
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(failed ? t.blocked : t.dim).child(text))
+        .child(div().id(`delegation-recovery-restore-${draft.id}`).flex_none().cursor_pointer().text_size(11).text_color(t.accent)
+          .on_click((_e, cx) => { cx.stop_propagation(); c.restoreRecovery?.(draft.id, cx); }).child("Restore"))
+        .child(div().id(`delegation-recovery-dismiss-${draft.id}`).flex_none().cursor_pointer().text_color(t.dim)
+          .on_click((_e, cx) => { cx.stop_propagation(); c.dismissRecovery?.(draft.id, cx); }).child(icon("x", 11)));
+    });
     const working = c.working;
     const typed = this.hasContent();
     const stop = working && !typed;

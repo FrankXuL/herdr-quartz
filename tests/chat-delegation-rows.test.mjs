@@ -185,12 +185,23 @@ test("a Delegated Session card closes the whole session once and hides Close aft
   const run = { id: "run-c", sessionId: "s-1", provider: "codex", label: "codex #1", text: "Inspect", status: "completed", result: "Done" };
   const context = (target) => ({ t, expanded: new Set(), toggle() {}, stopDelegation() {}, closeDelegation: (id, eventCx) => closed.push([id, eventCx]) });
   const element = renderDelegation({ id: run.id, kind: "delegation", run }, context(run));
-  const close = allNodes(element).find((node) => node._id === "delegation-close-s-1");
+  const close = allNodes(element).find((node) => node._id === "delegation-close-run-c");
   assert.ok(close?.onClick, "an open Delegated Session card offers Close on every run");
   close.onClick({}, cx);
   assert.deepEqual(closed, [["s-1", cx]], "Close targets the Delegated Session, not one run");
 
   const closedCard = renderDelegation({ id: run.id, kind: "delegation", run: { ...run, sessionClosed: true } }, context(run));
-  assert.equal(allNodes(closedCard).some((node) => node._id === "delegation-close-s-1"), false,
+  assert.equal(allNodes(closedCard).some((node) => node._id === "delegation-close-run-c"), false,
     "a closed session no longer offers Close");
+});
+
+test("each Delegation Run card of one session gets its own Close element id", () => {
+  const t = { border: "#ddd", surface: "#fff", muted: "#777", foreground: "#111", dim: "#999", working: "#0a0", hover: "#eee", ansi1: "#f00", ansi2: "#0a0" };
+  const context = { t, expanded: new Set(), toggle() {}, stopDelegation() {}, closeDelegation() {} };
+  const first = renderDelegation({ id: "run-1", kind: "delegation", run: { id: "run-1", sessionId: "s-1", provider: "codex", label: "codex #1", text: "one", status: "completed", result: "1" } }, context);
+  const second = renderDelegation({ id: "run-2", kind: "delegation", run: { id: "run-2", sessionId: "s-1", provider: "codex", label: "codex #1", text: "two", status: "running" } }, context);
+  const ids = (el) => allNodes(el).map((node) => node._id).filter((id) => typeof id === "string" && id.startsWith("delegation-close-"));
+
+  assert.deepEqual(ids(first), ["delegation-close-run-1"], "Close ids are unique per Delegation Run, not shared by session");
+  assert.deepEqual(ids(second), ["delegation-close-run-2"]);
 });

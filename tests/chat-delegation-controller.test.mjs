@@ -562,3 +562,55 @@ test("concurrent follow-ups to one starting Delegated Session share a single hos
   assert.equal(controller.runs.length, 2);
 });
 
+
+test("a new Delegated Session whose host never starts leaves the @ target list", async () => {
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    startHost: async () => { throw new Error("host unavailable"); },
+  });
+
+  await assert.rejects(controller.dispatch({ provider: "codex", text: "Try", images: [] }), /host unavailable/);
+  assert.deepEqual(controller.openSessions(), [], "a session that never got a host is not a ghost target");
+  const targets = await controller.targets();
+  assert.equal(targets.some((target) => target.kind === "session"), false);
+  assert.equal(controller.runs[0].status, "failed");
+  assert.equal(controller.runs[0].sessionClosed, true, "its failed Delegation Run snapshot is marked closed");
+});
+
+test("stopping a brand-new session before it sends also retires its ghost session", async () => {
+  const start = deferred();
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    startHost: () => start.promise,
+  });
+  const outcome = controller.dispatch({ provider: "codex", text: "Cancel me", images: [] })
+    .then((run) => ({ run }), (error) => ({ error }));
+  const run = controller.runs[0];
+  await controller.stop(run.id);
+  start.reject(new Error("host startup interrupted"));
+  const finished = await outcome;
+
+  assert.equal(finished.error.name, "AbortError");
+  assert.equal(run.status, "stopped");
+  assert.deepEqual(controller.openSessions(), [], "a stopped-before-send session never started, so it is not addressable");
+});
+
+test("installed providers are cached across targets and retried after a failure", async () => {
+  let calls = 0;
+  let fail = true;
+  const controller = new DelegationController({
+    installedProviders: async () => {
+      calls++;
+      if (fail) throw new Error("registry warming");
+      return ["codex"];
+    },
+    startHost: async () => warmHost(),
+  });
+
+  await assert.rejects(controller.targets(), /registry warming/);
+  assert.equal(calls, 1, "a failed provider lookup is not cached");
+  fail = false;
+  assert.deepEqual((await controller.targets()).map((target) => target.provider), ["codex"]);
+  await controller.targets();
+  assert.equal(calls, 2, "a successful provider lookup is reused across @ menu updates");
+});

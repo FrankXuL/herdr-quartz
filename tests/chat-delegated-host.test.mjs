@@ -775,3 +775,43 @@ test("a queued follow-up ignores the previous run's output until its own turn st
   assert.match(String(finished[1].result), /follow up answer/);
   host.close();
 });
+
+test("a warm session's later run never steals the previous run's assistant result", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+
+  const sending1 = host.send({ runId: "run-1", text: "answer me" });
+  await until(() => request(runtime.link, "send", 0), "the first send");
+  runtime.link.push([
+    { t: "res", id: request(runtime.link, "send", 0).id, ok: true, data: { disposition: "started" } },
+    { t: "patch", seq: 1, state: { phase: "working" }, upsert: [
+      { id: "u1", kind: "user", text: "answer me", source: "composer", ts: 1 },
+      { id: "a1", kind: "assistant", text: "first answer", streaming: true, ts: 2 },
+    ] },
+  ]);
+  assert.deepEqual(await sending1, { disposition: "started" });
+  runtime.link.patch(2, { phase: "idle" }, [
+    { id: "a1", kind: "assistant", text: "first answer", streaming: false, ts: 3 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === "run-1" && update.status === "completed"), "run 1 to finish");
+
+  const sending2 = host.send({ runId: "run-2", text: "just a tool, no answer" });
+  await until(() => request(runtime.link, "send", 1), "the second send");
+  runtime.link.push([
+    { t: "res", id: request(runtime.link, "send", 1).id, ok: true, data: { disposition: "started" } },
+    { t: "patch", seq: 3, state: { phase: "working" }, upsert: [
+      { id: "u2", kind: "user", text: "just a tool, no answer", source: "composer", ts: 4 },
+      { id: "tool-2", kind: "tool", title: "Read src/main.js", status: "running", ts: 5 },
+    ] },
+  ]);
+  assert.deepEqual(await sending2, { disposition: "started" });
+  runtime.link.patch(4, { phase: "idle" }, [
+    { id: "tool-2", kind: "tool", title: "Read src/main.js", status: "completed", ts: 6 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === "run-2" && update.status === "completed"), "run 2 to finish");
+
+  const finished = updates.find(([id, update]) => id === "run-2" && update.status === "completed");
+  assert.equal(finished[1].result, null, "a tool-only turn must not carry the previous turn's assistant answer");
+  host.close();
+});

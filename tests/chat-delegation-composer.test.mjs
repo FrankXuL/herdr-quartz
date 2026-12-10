@@ -689,3 +689,44 @@ test("picking an existing Delegated Session inserts @codex #1 and dispatches wit
     text: "inspect this", images: [], mode: "followUp",
   }], "an Alt+Enter send to an existing session forwards followUp and keeps its session id");
 });
+
+test("a failed recovery keeps its target route, shows Failed text, and restores the session", () => {
+  const t = { accent: "accent", input: "input", surface: "surface", border: "border", foreground: "foreground", background: "background", solid: "solid", solid_foreground: "solid-foreground", raised: "raised", dim: "dim", blocked: "blocked", hover: "hover" };
+  const composer = makeComposer();
+  const provider = composer.addRecovery({ kind: "provider", provider: "codex", label: "Codex", text: "@codex task", message: "task", images: [] }, "failed");
+  const session = composer.addRecovery({ kind: "session", sessionId: "s-1", provider: "codex", label: "codex #1", text: "@codex #1 task", message: "task", images: [] }, "failed");
+  composer.addRecovery({ kind: "provider", provider: "pi", label: "Pi", text: "@pi task", message: "task", images: [] }, "saved");
+
+  assert.equal(provider.status, "failed");
+  assert.equal(provider.kind, "provider", "the routing target survives alongside the recovery status");
+  assert.equal(session.kind, "session");
+
+  const tree = composer.view(t, { working: false, footer: element(), action() {}, restoreRecovery() {}, dismissRecovery() {} });
+  const labels = visit(tree).flatMap((node) => node.childNodes.filter((child) => typeof child === "string"));
+  assert.ok(labels.includes("Failed new task · Codex"), "a failed provider recovery is not labelled Saved draft");
+  assert.ok(labels.includes("Failed · codex #1"), "an existing Delegated Session recovery names the session");
+  assert.ok(labels.includes("Saved draft · Pi"));
+
+  composer.restoreDraft(session);
+  assert.deepEqual(composer.delegationTarget(), { kind: "session", sessionId: "s-1", provider: "codex", label: "codex #1" },
+    "restoring a session recovery restores its route, not just its text");
+});
+
+test("typing @codex #1 at the start keeps the target menu open while a later @ stays files", () => {
+  const composer = makeComposer();
+  composer.set("@codex #1");
+  assert.deepEqual(composer.wanted(), { kind: "mentions", query: "codex #1", start: 0 },
+    "the number filter is reachable by typing, with a space before #n");
+  composer.menu = { kind: "mentions", query: "codex #1", start: 0 };
+  composer.insertDelegation({ kind: "session", id: "s-1", provider: "codex", label: "codex #1" });
+  assert.equal(composer.value, "@codex #1 ");
+  assert.deepEqual(composer.delegationTarget(), { kind: "session", sessionId: "s-1", provider: "codex", label: "codex #1" });
+
+  composer.set("@codex ");
+  assert.deepEqual(composer.wanted(), { kind: "mentions", query: "codex", start: 0 },
+    "a trailing space no longer closes the leading target menu");
+
+  composer.set("summarize @codex");
+  assert.deepEqual(composer.wanted(), { kind: "files", query: "codex", start: 10 },
+    "a mid-message @ stays pure file autocomplete");
+});
