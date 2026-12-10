@@ -19,6 +19,8 @@ import { QUOTE_HEADER, parseQuotedMessage, quoteChipLabel } from "./delegation.j
 import { commandChips, fileTarget, latestActionLabel, searchChips } from "./tool-format.js";
 
 const MAX_LINES = 400;
+const EXPANDED_GROUP_MAX_H = 260;
+const TOOL_BODY_MAX_H = 320;
 
 const secsSince = (ts, c) => Math.max(0, Math.floor((c.now - ts) / 1000));
 
@@ -449,7 +451,12 @@ function toolBody(it, d, c) {
   const fullText = c.full.get(it.id);
   const out = fullText ?? it.output ?? "";
   const truncated = it.outputTruncated && fullText == null;
-  const box = v_flex().mt(2).rounded(8).bg(t.surface).border_1().border_color(alpha(t.border, 0.5)).px(10).py(8).gap(8).max_w_full();
+  const handle = c.toolBodyScroll?.(it.id) ?? null;
+  const box = v_flex().id(`tool-body-${it.id}`).mt(2).rounded(8).bg(t.surface)
+    .border_1().border_color(alpha(t.border, 0.5)).px(10).py(8).gap(8).max_w_full()
+    .max_h(TOOL_BODY_MAX_H).overflow_y_scrollbar()
+    .when(Boolean(handle), (e) => e.track_scroll(handle))
+    .on_scroll_wheel((event, cx) => c.toolBodyWheel?.(it.id, event, cx));
   const parts = [];
   if (d.type === "bash") {
     parts.push(commandLine(d.command, c));
@@ -502,9 +509,9 @@ function group(r, c) {
     ? v_flex().id(`grp-cards-${r.id}`).flex_none().gap(3).pt(2).on_size_change((sz, cx) => c.groupMeasured(r.id, sz.height, cx))
       .children(shownMembers.map((m) => (m.kind === "thinking" ? thinking(m, c) : tool(m, c))))
     : null;
-  if (inner && open && s.running) {
-    const handle = c.groupScroll?.(r.id, shownMembers.length) ?? null;
-    const scroller = inner.max_h(260).overflow_y_scroll()
+  if (inner && (open || anim?.target === "close")) {
+    const handle = open ? c.groupScroll?.(r.id, shownMembers.length) ?? null : null;
+    const scroller = inner.max_h(EXPANDED_GROUP_MAX_H).overflow_y_scrollbar()
       .when(Boolean(handle), (e) => e.track_scroll(handle))
       .on_scroll_wheel((event, cx) => c.groupWheel?.(r.id, event, cx));
     inner = liveScroll(scroller, c, `grp-${r.id}`, handle);
@@ -534,12 +541,12 @@ function agentPhase(r, c) {
     .child(div().flex_none().font_medium().child("Agents"))
     .child(div().flex_none().child(running ? `· ${active} working` : label))
     .when(failed, (e) => e.child(div().flex_none().text_size(11.5).text_color(t.ansi1).child("Needs attention")));
-  const handle = running ? c.groupScroll?.(r.id, r.items.length) ?? null : null;
-  let scroller = v_flex().id(`agent-phase-body-${r.id}`).max_h(260).overflow_y_scroll().gap(3).pt(2)
+  const handle = c.groupScroll?.(r.id, r.items.length) ?? null;
+  let scroller = v_flex().id(`agent-phase-body-${r.id}`).max_h(EXPANDED_GROUP_MAX_H).overflow_y_scrollbar().gap(3).pt(2)
     .when(Boolean(handle), (e) => e.track_scroll(handle))
     .on_scroll_wheel((event, cx) => c.groupWheel?.(r.id, event, cx))
     .children(r.items.map((it) => tool(it, c)));
-  if (running) scroller = liveScroll(scroller, c, `agent-phase-${r.id}`, handle);
+  scroller = liveScroll(scroller, c, `agent-phase-${r.id}`, handle);
   const body = railBody(div().pt(2).child(scroller), c);
   return v_flex().child(head).child(body);
 }
@@ -783,16 +790,13 @@ function agentCard(it, d, c) {
   if (open && (steps.length || final)) {
     const pieces = [];
     if (steps.length) {
-      let list = v_flex().id(`agent-steps-${it.id}`).gap(3)
+      const handle = c.agentStepsScroll?.(it.id, steps.length) ?? null;
+      let list = v_flex().id(`agent-steps-${it.id}`).gap(3).max_h(EXPANDED_GROUP_MAX_H).overflow_y_scrollbar()
+        .when(Boolean(handle), (e) => e.track_scroll(handle))
+        .on_scroll_wheel((event, cx) => c.agentStepsWheel?.(it.id, event, cx))
         .children(steps.map((k) => (k.kind === "tool" ? tool(k, c) : k.kind === "thinking" ? thinking(k, c)
           : k.kind === "assistant" ? div().text_size(13).line_height("20px").text_color(t.muted).child(blocks(k, c)) : item(k, c))));
-      if (active) {
-        const handle = c.agentStepsScroll?.(it.id, steps.length) ?? null;
-        const scroller = list.max_h(260).overflow_y_scroll()
-          .when(Boolean(handle), (e) => e.track_scroll(handle))
-          .on_scroll_wheel((event, cx) => c.agentStepsWheel?.(it.id, event, cx));
-        list = liveScroll(scroller, c, `agent-steps-${it.id}`, handle);
-      }
+      list = liveScroll(list, c, `agent-steps-${it.id}`, handle);
       pieces.push(railBody(div().pt(2).child(list), c));
     }
     if (final) {

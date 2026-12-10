@@ -360,8 +360,8 @@ test("the Tasks panel owns a capsule progress and a bounded step well", () => {
   assert.match(allText(el), /Run the tests/);
 });
 
-test("scroll handles for live groups and agent steps are synced outside render and never created in trackedScroll", () => {
-  const extract = (name, keyword = "  ") => extractMethod(mainSource, name);
+test("scroll handles for active and settled expanded containers are synced outside render and never created in trackedScroll", () => {
+  const extract = (name) => extractMethod(mainSource, name);
   const isAtBottom = new Function(`${extractFunction(mainSource, "scrollAtBottom")}; return scrollAtBottom;`)();
   let inRender = false;
   let created = 0;
@@ -370,24 +370,27 @@ test("scroll handles for live groups and agent steps are synced outside render a
     new() {
       if (inRender) throw new Error("ScrollHandle.new() cannot run during render");
       created += 1;
-      return {
+      const handle = {
+        scrolledTo: [],
         offset: () => ({ y: 0 }),
         content_size: () => ({ height: 600 }),
         viewport_size: () => ({ height: 260 }),
-        scroll_to_item() {},
+        scroll_to_item(index) { handle.scrolledTo.push(index); },
         release() { released += 1; return true; },
       };
+      return handle;
     },
   };
   const Host = new Function(
     "ScrollHandle", "scrollAtBottom", "defaultOpen",
-    `return class {\n${extract("trackedScroll")}\n${extract("pruneScrolls")}\n${extract("syncAgentScrolls")}\n};`,
+    `return class {\n${extract("trackedScroll")}\n${extract("scrollWheel")}\n${extract("pruneScrolls")}\n${extract("syncAgentScrolls")}\n};`,
   )(fakeScroll, isAtBottom, defaultOpen);
   const host = new Host();
   host.groups = new Map([["g-work", true]]);
-  host.expanded = new Set(["kids:agent-run"]);
+  host.expanded = new Set(["kids:agent-run", "t-run"]);
   host.groupScrolls = new Map();
   host.agentStepsScrolls = new Map();
+  host.toolBodyScrolls = new Map();
   const runningTool = toolItem("t-run", { type: "bash", command: "make" }, { status: "running" });
   const runningAgent = toolItem("agent-run", { type: "agent", description: "Search" }, { status: "running" });
   let rows = [
@@ -398,24 +401,100 @@ test("scroll handles for live groups and agent steps are synced outside render a
   host.chatRows = () => rows;
 
   host.syncAgentScrolls();
-  assert.equal(created, 3, "non-render sync allocates handles for active group, agent phase, and expanded agent card");
+  assert.equal(created, 4, "non-render sync allocates handles for active group, agent phase, expanded agent steps, and expanded tool body");
+  assert.equal(host.groupScrolls.get("g-work").active, true);
+  assert.equal(host.groupScrolls.get("g-work").follow, true);
+  assert.equal(host.toolBodyScrolls.get("t-run").active, false);
+  assert.equal(host.toolBodyScrolls.get("t-run").follow, false);
 
   inRender = true;
-  assert.ok(host.trackedScroll(host.groupScrolls, "g-work", 1));
+  const workHandle = host.trackedScroll(host.groupScrolls, "g-work", 2);
+  assert.deepEqual(workHandle.scrolledTo, [1], "active group follows its tail");
   assert.ok(host.trackedScroll(host.groupScrolls, "g-agents", 1));
   assert.ok(host.trackedScroll(host.agentStepsScrolls, "agent-run", 1));
+  const toolHandle = host.trackedScroll(host.toolBodyScrolls, "t-run", 0);
+  assert.deepEqual(toolHandle.scrolledTo, [], "tool body never auto-scrolls");
   assert.equal(host.trackedScroll(host.groupScrolls, "missing-group", 1), null, "missing handle returns null instead of calling ScrollHandle.new()");
-  assert.equal(created, 3);
+  assert.equal(created, 4);
   inRender = false;
 
   runningTool.status = "done";
   runningAgent.status = "done";
   host.syncAgentScrolls();
-  assert.equal(released, 3, "settled scroll handles are released outside render");
+  assert.equal(released, 0, "handles stay alive after settling while still expanded");
+  assert.equal(host.groupScrolls.get("g-work").active, false);
+  assert.equal(host.groupScrolls.get("g-work").follow, false);
+  assert.equal(host.agentStepsScrolls.get("agent-run").active, false);
+  assert.equal(host.agentStepsScrolls.get("agent-run").follow, false);
+
+  inRender = true;
+  host.trackedScroll(host.groupScrolls, "g-work", 3);
+  host.trackedScroll(host.agentStepsScrolls, "agent-run", 3);
+  assert.deepEqual(workHandle.scrolledTo, [1], "settled group stops auto-jumping to tail");
+  inRender = false;
+
+  // Settled wheel reaches bottom -> does not re-enable tail follow.
+  host.groupScrolls.get("g-work").handle.offset = () => ({ y: 340 });
+  host.scrollWheel(host.groupScrolls, "g-work", { delta: { y: -20 } }, { stop_propagation() {}, notify() {} });
+  assert.equal(host.groupScrolls.get("g-work").follow, false);
+
+  host.groups.set("g-work", false);
+  host.expanded.delete("kids:agent-run");
+  host.expanded.delete("t-run");
+  rows = [{ id: "g-work", kind: "group", items: [runningTool] }];
+  host.syncAgentScrolls();
+  assert.equal(released, 4, "closing or collapsing releases all handles outside render");
   assert.equal(host.groupScrolls.size, 0);
   assert.equal(host.agentStepsScrolls.size, 0);
+  assert.equal(host.toolBodyScrolls.size, 0);
 
   const renderBody = extract("renderChat");
   assert.equal(renderBody.includes("pruneAgentScrolls"), false, "renderChat must not prune or mutate scroll handles");
   assert.equal(renderBody.includes("syncAgentScrolls"), false, "renderChat must not sync scroll handles during render");
+});
+
+test("settled expanded groups, agent cards, and tool details stay bounded with scrollbars", () => {
+  const items = Array.from({ length: 12 }, (_, i) => toolItem(`done-${i}`, { type: "bash", command: `cmd ${i}` }, { status: "done", output: "out" }));
+  const groupHandle = scrollHandle(100);
+  const groupEl = cards.row({ id: "g-done", kind: "group", items }, context({
+    groupOpen: () => true,
+    groupScroll: () => groupHandle,
+    fade: () => fakeElement(),
+  }));
+  const groupNodes = allNodes(groupEl);
+  const groupScroller = groupNodes.find((node) => node._id === "grp-cards-g-done");
+  assert.equal(groupScroller._props.max_h?.[0], 260, "settled expanded work group stays capped at 260 px");
+  assert.ok("overflow_y_scrollbar" in groupScroller._props, "settled work group exposes a scrollbar");
+  assert.deepEqual(groupScroller._props.track_scroll, [groupHandle]);
+  assert.ok(groupNodes.some((node) => node._id === "grp-g-done-fade-top"));
+
+  const agent = toolItem("agent-settled", { type: "agent", description: "Audit" }, { status: "done" });
+  const stepHandle = scrollHandle(0);
+  const children = new Map([[agent.id, [
+    { id: "s1", kind: "tool", status: "done", detail: { type: "bash", command: "ls" }, title: "List" },
+    { id: "s-final", kind: "assistant", text: "Finished clean." },
+  ]]]);
+  const agentEl = cards.row({ id: agent.id, kind: "item", item: agent }, context({
+    children,
+    expanded: new Set([`kids:${agent.id}`]),
+    agentStepsScroll: () => stepHandle,
+  }));
+  const agentNodes = allNodes(agentEl);
+  const stepsScroller = agentNodes.find((node) => node._id === `agent-steps-${agent.id}`);
+  assert.equal(stepsScroller._props.max_h?.[0], 260, "settled expanded agent steps stay capped at 260 px");
+  assert.ok("overflow_y_scrollbar" in stepsScroller._props);
+  assert.deepEqual(stepsScroller._props.track_scroll, [stepHandle]);
+  assert.doesNotMatch(allText(stepsScroller), /Finished clean\./, "conclusion remains outside the bounded step scroller");
+  assert.match(allText(agentEl), /Conclusion/);
+
+  const detailItem = toolItem("bash-detail", { type: "bash", command: "cat log" }, { status: "done", output: "line\n".repeat(40) });
+  const detailHandle = scrollHandle(0);
+  const detailEl = cards.row({ id: detailItem.id, kind: "item", item: detailItem }, context({
+    expanded: new Set([detailItem.id]),
+    toolBodyScroll: () => detailHandle,
+  }));
+  const detailBox = allNodes(detailEl).find((node) => node._id === `tool-body-${detailItem.id}`);
+  assert.equal(detailBox._props.max_h?.[0], 320, "expanded tool detail stays capped at 320 px");
+  assert.ok("overflow_y_scrollbar" in detailBox._props);
+  assert.deepEqual(detailBox._props.track_scroll, [detailHandle]);
 });

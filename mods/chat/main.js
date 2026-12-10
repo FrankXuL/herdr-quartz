@@ -227,8 +227,9 @@ export default class HerdrChat extends View {
     this.groups = new Map(); // work group id → open (the person's choice)
     this.groupAnims = new Map(); // work group id → {target, step, h} while it slides
     this.groupH = new Map(); // work group id → its cards' natural height (layout px)
-    this.groupScrolls = new Map(); // work-group/agent-phase id → {handle, follow, count}
-    this.agentStepsScrolls = new Map(); // agent item id → {handle, follow, count}
+    this.groupScrolls = new Map(); // work-group/agent-phase id → {handle, follow, active, count}
+    this.agentStepsScrolls = new Map(); // agent item id → {handle, follow, active, count}
+    this.toolBodyScrolls = new Map(); // expanded tool item id → {handle, follow, active, count}
     this.codeViews = new Map();
     this.codeSel = new Map(); // code block key → its CodeView (codeview.js registers itself): the E2E's chat.codesel // "<item>:<block>" → {entity, props}: finished code blocks (codeview.js)
     this.uid = `v${++VIEWS}`;
@@ -2593,6 +2594,7 @@ export default class HerdrChat extends View {
     this.delegation?.close();
     this.pruneScrolls(this.groupScrolls, new Set());
     this.pruneScrolls(this.agentStepsScrolls, new Set());
+    this.pruneScrolls(this.toolBodyScrolls, new Set());
     // A sub-agent's host is its parent's: closing its peek or its tab leaves it running.
     if (this.sub || this.conn.hostTerminal()?.parent) {
       this.conn?.close();
@@ -2838,8 +2840,10 @@ export default class HerdrChat extends View {
     const state = map.get(id);
     if (!state) return null;
     state.count = count;
-    if (!state.follow && scrollAtBottom(state.handle)) state.follow = true;
-    if (state.follow && count) state.handle.scroll_to_item(count - 1);
+    if (state.active !== false) {
+      if (!state.follow && scrollAtBottom(state.handle)) state.follow = true;
+      if (state.follow && count) state.handle.scroll_to_item(count - 1);
+    }
     return state.handle;
   }
 
@@ -2867,7 +2871,7 @@ export default class HerdrChat extends View {
       if (consume) state.follow = false;
     } else if (atBottom) {
       consume = false;
-      state.follow = true;
+      if (state.active !== false) state.follow = true;
     } else {
       consume = true;
       state.follow = false;
@@ -2893,24 +2897,41 @@ export default class HerdrChat extends View {
   }
 
   syncAgentScrolls(rows = this.chatRows()) {
-    const groups = new Set();
+    const groups = new Map();
     for (const row of rows) {
       if (row.kind !== "group") continue;
       const active = row.items.some((it) => it.kind === "thinking" ? it.streaming
         : it.kind === "tool" && (it.status === "running" || it.status === "pending"));
       const open = row.agentPhase || (this.groups.get(row.id) ?? defaultOpen(row));
-      if (active && open) groups.add(row.id);
+      if (open) groups.set(row.id, active);
     }
-    const steps = new Set(this.store.items.filter((it) => it.kind === "tool" && it.detail?.type === "agent"
-      && (it.status === "running" || it.status === "pending") && this.expanded.has(`kids:${it.id}`)).map((it) => it.id));
-    for (const id of groups) {
-      if (!this.groupScrolls.has(id)) this.groupScrolls.set(id, { handle: ScrollHandle.new(), follow: true, count: 0 });
+    const steps = new Map();
+    const bodies = new Map();
+    for (const it of this.store.items) {
+      if (it.kind !== "tool") continue;
+      if (it.detail?.type === "agent") {
+        if (this.expanded.has(`kids:${it.id}`)) {
+          steps.set(it.id, it.status === "running" || it.status === "pending");
+        }
+      } else if (this.toolBodyScrolls && this.expanded.has(it.id)) {
+        bodies.set(it.id, false);
+      }
     }
-    for (const id of steps) {
-      if (!this.agentStepsScrolls.has(id)) this.agentStepsScrolls.set(id, { handle: ScrollHandle.new(), follow: true, count: 0 });
-    }
-    this.pruneScrolls(this.groupScrolls, groups);
-    this.pruneScrolls(this.agentStepsScrolls, steps);
+    const syncMap = (map, targets) => {
+      for (const [id, active] of targets) {
+        const existing = map.get(id);
+        if (!existing) {
+          map.set(id, { handle: ScrollHandle.new(), follow: active, active, count: 0 });
+        } else {
+          if (existing.active && !active) existing.follow = false;
+          existing.active = active;
+        }
+      }
+      this.pruneScrolls(map, targets);
+    };
+    syncMap(this.groupScrolls, groups);
+    syncMap(this.agentStepsScrolls, steps);
+    if (this.toolBodyScrolls) syncMap(this.toolBodyScrolls, bodies);
   }
 
   // The one column everything shares: centered, with a quiet gutter for its width handles.
@@ -3024,6 +3045,8 @@ export default class HerdrChat extends View {
       groupWheel: (id, event, cx) => this.scrollWheel(this.groupScrolls, id, event, cx),
       agentStepsScroll: (id, count) => this.trackedScroll(this.agentStepsScrolls, id, count),
       agentStepsWheel: (id, event, cx) => this.scrollWheel(this.agentStepsScrolls, id, event, cx),
+      toolBodyScroll: (id) => this.trackedScroll(this.toolBodyScrolls, id, 0),
+      toolBodyWheel: (id, event, cx) => this.scrollWheel(this.toolBodyScrolls, id, event, cx),
       modelName: (m) => this.modelName(m), showCost: this.caps()?.cost !== false,
       children: this.children, color: (fg) => (fg?.startsWith("#") ? fg : theme()[fg] ?? null),
     };
