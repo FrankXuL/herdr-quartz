@@ -17,7 +17,7 @@
 //   · scroll:up|down · scroll:by:<dy> (the timeline by dy layout px: a wheel event of dy × the UI zoom pt) · hover:<itemId> · svghover:<itemId>:<k> (a diagram's ⤢ hint) · key:<k> · drop:<paths> · clear · type:<text>
 //   · wheel:<dy> (the open menu or picker, as the mouse wheel does) · outside (a press outside it)
 //   · shortcut:<action> (keys.default.json's actions, as their keys do)
-//   controls: chip:model|thinking|permission, latest, send, stop, restart,
+//   controls: chip:model|thinking|serviceTier|permission, latest, send, stop, restart,
 //   dialog:submit|cancel|choice:<id>|reason:<text>|other:<q>:<text>,
 //   picker:<n>, picker:scope:<n> (its scope tabs: /resume's folder/all, /model's accounts), copy:<itemId>, edit:<itemId>, open:<itemId>, enlarge:<itemId>:<k> (the viewer: viewer.js, its own viewer:… commands),
 //   enlarge:chip:<i>, chip-x:<i> (a composer image chip's thumbnail and ✕),
@@ -1032,6 +1032,21 @@ export default class HerdrChat extends View {
       if (rest) return this.fire("set_thinking", { level: rest }, cx);
       return this.openThinkingPicker(cx);
     }
+    if (name === "fast") {
+      const tiers = this.serviceTiers();
+      const accelerated = tiers.filter((tier) => tier.id !== "default");
+      if (!accelerated.length) return this.flash("No accelerated service tier is available", cx);
+      const value = rest.trim();
+      if (!value) return this.activateServiceTier(cx);
+      if (value.toLowerCase() === "on") {
+        const preferred = accelerated.find((tier) => tier.id === "fast") ?? accelerated[0];
+        return this.fire("set_service_tier", { tier: preferred.id }, cx);
+      }
+      if (value.toLowerCase() === "off" || value.toLowerCase() === "default") return this.fire("set_service_tier", { tier: "default" }, cx);
+      const selected = tiers.find((tier) => tier.id.toLowerCase() === value.toLowerCase() || tier.label?.toLowerCase() === value.toLowerCase());
+      if (selected) return this.fire("set_service_tier", { tier: selected.id }, cx);
+      return this.flash(`Unsupported service tier "${value}"`, cx);
+    }
     if (name === "resume") return this.openSessionsPicker(cx);
     if (name === "fork") return this.openForkPicker(cx);
     if (name === "transcript") return this.showTranscript(cx);
@@ -1370,6 +1385,34 @@ export default class HerdrChat extends View {
       this.closePicker(cx);
       this.fire("set_thinking", { level: it.value }, cx);
     }, { hint: keyHint("effort") }), cx);
+  }
+
+  serviceTiers() {
+    return this.store.state.capabilities?.serviceTiers ?? [];
+  }
+
+  activateServiceTier(cx) {
+    const tiers = this.serviceTiers();
+    const accelerated = tiers.filter((tier) => tier.id !== "default");
+    if (!accelerated.length) return this.flash("No accelerated service tier is available", cx);
+    if (accelerated.length > 1) return this.openServiceTierPicker(cx);
+    const current = this.store.state.serviceTier ?? "default";
+    const tier = current === accelerated[0].id ? "default" : accelerated[0].id;
+    return this.fire("set_service_tier", { tier }, cx);
+  }
+
+  openServiceTierPicker(cx) {
+    const current = this.store.state.serviceTier ?? "default";
+    const items = this.serviceTiers().map((tier) => ({
+      value: tier.id,
+      label: tier.label ?? tier.id,
+      detail: tier.description ?? "",
+      current: tier.id === current,
+    }));
+    this.openPicker(new Picker("serviceTier", "Service tier", items, (it, cx) => {
+      this.closePicker(cx);
+      this.fire("set_service_tier", { tier: it.value }, cx);
+    }), cx);
   }
 
   // Permission modes (capabilities.permissionModes): Ask, Accept edits, Plan… as the agent names them.
@@ -1780,6 +1823,7 @@ export default class HerdrChat extends View {
     switch (what) {
       case "chip:model": return this.openModelPicker(cx);
       case "chip:thinking": return this.openThinkingPicker(cx);
+      case "chip:serviceTier": return this.activateServiceTier(cx);
       case "chip:permission": return this.openModePicker(cx);
       case "handoff:return": return this.returnToChat(cx);
       case "handoff:show": return this.showHandoff(cx);

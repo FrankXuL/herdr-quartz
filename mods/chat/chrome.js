@@ -67,6 +67,23 @@ export function footerControls(v, t, { width }) {
       .child(icon("sparkles", 12.5)).when(!tiny, (e) => e.child(level)).child(chevron()));
     drawn.push("thinking");
   }
+  const serviceTiers = caps?.serviceTiers ?? [];
+  const serviceOptions = serviceTiers.filter((x) => x.id !== "default");
+  const selectedServiceTier = serviceTiers.find((x) => x.id === s.serviceTier && x.id !== "default") ?? null;
+  const serviceTierChip = serviceOptions.length > 0;
+  const serviceLabel = selectedServiceTier?.label ?? selectedServiceTier?.id ?? "Speed";
+  if (serviceTierChip) {
+    const description = selectedServiceTier?.description || (selectedServiceTier ? `${serviceLabel} service tier` : "Standard service tier");
+    left.push(chipEl("chip-service-tier", t, {
+      tip: `${description} · click or use /fast to change the service tier`,
+      onClick: (_e, cx) => v.control("chip:serviceTier", cx),
+      active: Boolean(selectedServiceTier),
+    }).when(small, (e) => e.px(6))
+      .child(icon("cpu", 12.5))
+      .when(!small, (e) => e.child(div().max_w(tier === "md" ? 80 : 120).truncate().child(serviceLabel)))
+      .when(!small, (e) => e.child(chevron())));
+    drawn.push("serviceTier");
+  }
   const modes = caps?.permissionModes ?? [];
   if (modes.length) {
     const m = modes.find((x) => x.id === s.permissionMode);
@@ -93,7 +110,11 @@ export function footerControls(v, t, { width }) {
   }
   v.footerChips = drawn;
   // Statuses: as many chips as fit, then "+N".
-  const leftW = 20 + Math.min(name.length * 6.8, tier === "md" ? 120 : 180) + 46 + (thinkingChip ? 80 : 0) + (modes.length ? (tier === "md" ? 80 : 100) : 0) + (u ? (cost != null ? 90 : 50) : 0);
+  const serviceTierW = serviceTierChip
+    ? small ? 12 + 12.5 + 2
+      : 2 + 16 + 12.5 + 12 + Math.min(serviceLabel.length * 6.8, tier === "md" ? 80 : 120) + 11
+    : 0;
+  const leftW = 20 + Math.min(name.length * 6.8, tier === "md" ? 120 : 180) + 46 + (thinkingChip ? 80 : 0) + serviceTierW + (modes.length ? (tier === "md" ? 80 : 100) : 0) + (u ? (cost != null ? 90 : 50) : 0);
   let room = tier === "xs" || tier === "sm" ? 0 : Math.max(0, width - leftW - 40);
   const list = caps?.extensionUi === false ? [] : v.visibleStatuses();
   const shown = [];
