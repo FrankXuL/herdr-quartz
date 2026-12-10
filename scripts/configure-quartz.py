@@ -60,8 +60,16 @@ def prepare(repo, app, selection, stage):
         })
 
     keys = read_json(app / "keys.json")
+    base_keys = read_json(repo / "keys.json")
+    for section, bindings in base_keys.items():
+        if not section.startswith("mod:") or not isinstance(bindings, dict):
+            continue
+        user_bindings = keys.get(section, {})
+        if isinstance(user_bindings, dict):
+            keys[section] = {**bindings, **user_bindings}
+
     existing_quartz = keys.get("layout:quartz", {})
-    base_quartz = read_json(repo / "keys.json")["layout:quartz"]
+    base_quartz = base_keys["layout:quartz"]
     previous_owned = {}
     for integration in previous:
         previous_owned.update(overlay_keys(repo, integration))

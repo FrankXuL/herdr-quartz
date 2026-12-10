@@ -22,12 +22,12 @@
 //   picker:<n>, picker:scope:<n> (its scope tabs: /resume's folder/all, /model's accounts), copy:<itemId>, edit:<itemId>, open:<itemId>, enlarge:<itemId>:<k> (the viewer: viewer.js, its own viewer:… commands),
 //   enlarge:chip:<i>, chip-x:<i> (a composer image chip's thumbnail and ✕),
 //   widget:<key>, status:hide|show:<key>, queue:edit|move|remove:<message id> (a queued row),
-//   status:toggle-hidden, statuses (the +N popover), plan (opens or closes the plan strip's steps),
+//   status:toggle-hidden, statuses (the +N popover), plan (opens or closes the plan strip's steps), find
 //   handoff:return|show|close|cancel (the hand-off banner), conflict:go|take
 
 import { View, div } from "gpui-kit";
 import { fps_monitor } from "gpui-fps";
-import { v_flex, h_flex, Popup } from "gpui-base";
+import { v_flex, h_flex, Popup, InputState, Input } from "gpui-base";
 import { agents, appHome, closeOverlay, focused, hc, home, nextCommand, notify, openOverlay, panes, props, run, settings, setShared, shared, spaces, terminals, theme, updates, window as appWindow } from "herdr";
 import { modPanes, readDoc } from "./place.js";
 import { getDoc, hideHost, locate } from "./hostpane.js";
@@ -37,6 +37,7 @@ import { Connection, NotTaken, delegationAdapter, readConfig, readRegistry, regi
 import { DelegationController } from "./delegation.js";
 import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
+import { findMatches, stepMatch } from "./find.js";
 import { lineOf, planProgress, row, samePlan } from "./cards.js";
 import { buildRows, cardLive, defaultOpen, groupCards } from "./rows.js";
 import { space } from "./space.js";
@@ -69,6 +70,48 @@ const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 // account is a tab); the mod names none of them.
 const modelTab = (p) => p.replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 
+function hasFindItem(root, itemId, children) {
+  if (root.id === itemId) return true;
+  return (children.get(root.id) ?? []).some((child) => hasFindItem(child, itemId, children));
+}
+
+function projectItemRows(item, children, openAgents, depth = 0) {
+  const rows = [{ id: item.id, kind: "item", item, findDepth: depth }];
+  if (!openAgents.has(item.id)) return rows;
+  const kids = (children.get(item.id) ?? []).filter((kid) => kid.kind !== "assistant" || kid.text?.trim());
+  for (const kid of kids) rows.push(...projectItemRows(kid, children, openAgents, depth + 1));
+  return rows;
+}
+
+// The custom Timeline can only measure its own rows. While a search hit lives
+// inside a group or agent card, show that container's opened cards as individual
+// rows so the hit has a real, scrollable row of its own.
+function projectFindRows(rows, children, match) {
+  if (!match) return rows;
+  const at = rows.findIndex((row) => row.id === match.rowId);
+  if (at < 0) return rows;
+  const container = rows[at];
+  const openAgents = new Set((match.expandKeys ?? []).filter((key) => key.startsWith("kids:")).map((key) => key.slice(5)));
+  let projected = null;
+  if (container.kind === "group" && (match.expandKeys ?? []).includes(container.id)
+    && container.items.some((item) => hasFindItem(item, match.itemId, children))) {
+    projected = container.items.flatMap((item) => projectItemRows(item, children, openAgents));
+  } else if (container.kind === "item" && openAgents.has(container.item.id)
+    && hasFindItem(container.item, match.itemId, children)) {
+    projected = projectItemRows(container.item, children, openAgents);
+  }
+  if (!projected) return rows;
+  return [...rows.slice(0, at), ...projected, ...rows.slice(at + 1)];
+}
+
+function findRowTop(rows, id, timeline) {
+  const at = rows.findIndex((row) => row.id === id);
+  if (at < 0) return null;
+  let top = 0;
+  for (let i = 0; i < at; i++) top += timeline.h(rows[i]);
+  return top;
+}
+
 export default class HerdrChat extends View {
   init(_props, cx) {
     const p = props() ?? {};
@@ -99,8 +142,9 @@ export default class HerdrChat extends View {
     this.store = new Store();
     this.timeline = new Timeline("herdr-chat-timeline", uiScale);
     this.expanded = new Set();
+    this.chatFind = { open: false, input: null, matches: [], at: -1, pending: null };
     this.full = new Map();
-    this.dialog = new DialogCard((cx) => { this.debug?.mark(); cx?.notify(); }, () => this.composer.focus());
+    this.dialog = new DialogCard((cx) => { this.debug?.mark(); cx?.notify(); }, () => this.focusInput());
     this.picker = null;
     this.handoff = null;
     this.transcript = false;
@@ -193,7 +237,7 @@ export default class HerdrChat extends View {
       this.keepHostHidden(this.myPane(), cx);
     });
     this.composer.focus();
-    cx.timer.after(400, () => this.composer.focus());
+    cx.timer.after(400, () => this.focusInput());
     // The right-click menu's Open as a chat tab (chat-menu): straight on to the tab.
     if (this.peekMode && p.then === "tab") this.openAsTab(cx);
   }
@@ -348,7 +392,8 @@ export default class HerdrChat extends View {
   focusInput() {
     const me = this.myPane();
     if (me && focused()?.tab !== me.tab) return; // never take the keyboard from another tab
-    if (this.picker) this.picker.focus();
+    if (this.chatFind?.open) this.chatFind.input?.focus();
+    else if (this.picker) this.picker.focus();
     else if (this.store.state.dialog && this.dialog.field && ["input", "editor"].includes(this.store.state.dialog.method)) this.dialog.field.focus();
     else this.composer.focus();
   }
@@ -1906,8 +1951,116 @@ export default class HerdrChat extends View {
     });
   }
 
+  chatRows() {
+    return space(buildRows(this.store.items, this.store.state, this.delegation?.runs ?? []));
+  }
+
+  openChatFind(cx) {
+    const f = this.chatFind;
+    if (!f.input) {
+      f.input = InputState.new({ placeholder: "Find in chat" });
+      f.input.on("change", (_e, cx) => {
+        this.refreshChatFind(this.chatRows(), cx, { reset: true });
+        cx.notify();
+      });
+      f.input.on("submit", (_e, cx) => this.stepChatFind(1, cx));
+    }
+    const wasOpen = f.open;
+    f.open = true;
+    this.refreshChatFind(this.chatRows(), cx, { reset: !wasOpen });
+    this.focusInput();
+    cx.timer.after(150, () => { if (f.open) this.focusInput(); });
+    this.debug.mark();
+    cx.notify();
+  }
+
+  closeChatFind(cx) {
+    if (!this.chatFind.open) return;
+    const match = this.chatFind.matches[this.chatFind.at];
+    this.chatFind.open = false;
+    this.chatFind.pending = match?.rowId ?? null;
+    this.composer.focus();
+    this.debug.mark();
+    cx.notify();
+  }
+
+  refreshChatFind(rows, cx, { reset = false } = {}) {
+    const f = this.chatFind;
+    if (!f.open || !f.input) return;
+    const previous = f.matches[f.at] ?? null;
+    const matches = findMatches(f.input.value(), this.store.items, rows, this.full);
+    let at = -1;
+    if (reset) at = matches.length ? 0 : -1;
+    else if (previous) at = matches.findIndex((match) => match.itemId === previous.itemId && match.field === previous.field && match.offset === previous.offset);
+    if (at < 0 && matches.length) at = 0;
+    const active = at >= 0 ? matches[at] : null;
+    const selectionChanged = active?.itemId !== previous?.itemId || active?.field !== previous?.field || active?.offset !== previous?.offset;
+    const changed = matches.length !== f.matches.length || selectionChanged;
+    f.matches = matches;
+    f.at = at;
+    if (active && (reset || selectionChanged)) this.activateChatFind(active, rows);
+    else if (!active) f.pending = null;
+    if (changed) this.debug.mark();
+  }
+
+  activateChatFind(match, rows) {
+    for (const key of match.expandKeys ?? []) {
+      if (rows.some((row) => row.kind === "group" && row.id === key)) {
+        this.groups.set(key, true);
+        this.groupAnims.delete(key);
+      } else this.expanded.add(key);
+    }
+    this.chatFind.pending = match.itemId;
+  }
+
+  stepChatFind(direction, cx) {
+    const f = this.chatFind;
+    if (!f.open) return;
+    f.at = stepMatch(f.matches, f.at, direction);
+    const match = f.at >= 0 ? f.matches[f.at] : null;
+    if (match) this.activateChatFind(match, this.chatRows());
+    else f.pending = null;
+    this.debug.mark();
+    cx.notify();
+  }
+
+  positionChatFind(rows) {
+    const f = this.chatFind;
+    if (f.pending == null) return;
+    const top = findRowTop(rows, f.pending, this.timeline);
+    f.pending = null;
+    if (top == null) return;
+    this.timeline.sticky = false;
+    this.timeline.top = Math.max(0, top - 48);
+  }
+
+  chatFindBar(t) {
+    const f = this.chatFind;
+    const query = f.input?.value() ?? "";
+    const count = !query ? "" : f.matches.length ? `${f.at + 1} of ${f.matches.length}` : "No results";
+    const button = (id, label, tip, action) => div().id(id).size(24).flex().items_center().justify_center().rounded(5)
+      .cursor_pointer().text_color(t.dim).hover((e) => e.bg(t.hover).text_color(t.foreground)).tooltip(tip)
+      .on_click((_e, cx) => action(cx)).child(icon(label, 12));
+    return div().id("chat-find-overlay").key_context("HerdrChatFind").absolute().top(8).left(0).right(0).flex().justify_center()
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") this.closeChatFind(cx);
+        else if (e.key === "enter" && e.modifiers?.shift) this.stepChatFind(-1, cx);
+        else return;
+        cx.stop_propagation();
+      })
+      .child(this.column(h_flex().id("chat-find-bar").w_full().h(40).px(8).gap(7).items_center().rounded(9)
+        .border_1().border_color(t.input).bg(t.popover).text_color(t.foreground).shadow_md()
+        .child(div().id("chat-find-input").flex_1().min_w(0).h(28).px(7).flex().items_center().rounded(5).bg(t.background)
+          .child(Input.new(f.input).flex_1().h_full().text_size(12.5).text_color(t.foreground)))
+        .child(div().id("chat-find-count").min_w(78).text_size(11.5).text_color(count && !f.matches.length ? t.ansi1 : t.dim).child(count))
+        .child(button("chat-find-prev", "chevron-up", "Previous match (Shift+Enter)", (cx) => this.stepChatFind(-1, cx)))
+        .child(button("chat-find-next", "chevron-down", "Next match (Enter)", (cx) => this.stepChatFind(1, cx)))
+        .child(button("chat-find-close", "x", "Close (Esc)", (cx) => this.closeChatFind(cx)))));
+  }
+
   command(c, cx) {
     this.log(`command ${c}`);
+    if (c === "find") return this.openChatFind(cx);
     // codesel:<block key>:<line>:<col>:<line>:<col>: select in a code block, as a drag does (E2E).
     if (c.startsWith("codesel:")) {
       const [r0, c0, r1, c1] = c.split(":").slice(-4).map(Number);
@@ -2455,9 +2608,13 @@ export default class HerdrChat extends View {
     this.renders = (this.renders ?? 0) + 1;
     const t = theme();
     const s = this.store.state;
-    const rows = (this.rows = space(buildRows(this.store.items, s, this.delegation?.runs ?? [])));
+    const rows = (this.rows = this.chatRows());
+    if (this.chatFind.open) this.refreshChatFind(rows, cx);
     this.children = rows.children;
     const c = this.ctx(t);
+    const activeFind = this.chatFind.open ? this.chatFind.matches[this.chatFind.at] ?? null : null;
+    const timelineRows = activeFind ? space(projectFindRows(rows, this.children, activeFind)) : rows;
+    const findBar = this.chatFind.open ? this.chatFindBar(t) : null;
     const empty = this.isEmpty();
     const banner = this.banner(t);
     const widgets = s.capabilities?.extensionUi === false ? [] : s.widgets;
@@ -2509,9 +2666,17 @@ export default class HerdrChat extends View {
       const emptyBody = v_flex().gap(18).child(emptyState(this, t)).child(bottom)
         .when(notes.length > 0, (e) => e.child(notices));
       const emptyView = v_flex().flex_1().min_h(0).justify_center().pb(40).child(this.column(emptyBody));
-      return this.hud(root.child(emptyView).children(this.columnWidthHandles(t)));
+      let emptyRoot = root.child(emptyView).children(this.columnWidthHandles(t));
+      if (findBar) emptyRoot = emptyRoot.child(findBar);
+      return this.hud(emptyRoot);
     }
-    const timeline = this.timeline.view(rows, (r) => this.column(row(r, c)), {
+    const projectionContext = activeFind ? { ...c, expanded: new Set([...this.expanded].filter((key) => !key.startsWith("kids:"))) } : c;
+    this.positionChatFind(timelineRows);
+    const timeline = this.timeline.view(timelineRows, (r) => {
+      let content = row(r, r.findDepth == null ? c : projectionContext);
+      if (r.findDepth > 0) content = div().pl(12 * r.findDepth).pr(8).child(content);
+      return this.column(content);
+    }, {
       onNearTop: () => this.wantOlder(),
       thumb: alpha(t.muted, 0.35),
     });
@@ -2526,7 +2691,9 @@ export default class HerdrChat extends View {
     const latestOverlay = div().absolute().top(-14).left(0).right(0).flex().justify_center().child(latest);
     const bottomFrame = div().relative().flex_none().pt(20).pb(6).child(this.column(bottom))
       .when(!this.timeline.sticky, (e) => e.child(latestOverlay));
-    return this.hud(root.child(timelineFrame).child(bottomFrame).children(this.columnWidthHandles(t)));
+    let chatRoot = root.child(timelineFrame).child(bottomFrame).children(this.columnWidthHandles(t));
+    if (findBar) chatRoot = chatRoot.child(findBar);
+    return this.hud(chatRoot);
   }
 
   // The FPS HUD (debug/fps): on top of the chat, last child of the root.
