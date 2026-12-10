@@ -34,7 +34,7 @@ import { getDoc, hideHost, locate } from "./hostpane.js";
 import { SHORTCUTS, actionName, chordOf, errors as keyErrors, keyHint, loadShortcuts, shortcuts, withKey } from "./shortcuts.js";
 import { keepKeys } from "./keymap.js";
 import { Connection, NotTaken, delegationAdapter, readConfig, readRegistry, registeredHost, runsHost } from "./connection.js";
-import { DelegationController } from "./delegation.js";
+import { DelegationController, composeOutgoingMessage, parseQuotedMessage, quoteChipFromReply, quoteChipFromDelegationRun } from "./delegation.js";
 import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
 import { findMatches, stepMatch } from "./find.js";
@@ -947,10 +947,15 @@ export default class HerdrChat extends View {
   // Text (and image chips) handed back to the composer: a queued message taken out to edit, a send
   // the agent rejected, text the host returns (`editorText`). It goes after what is typed there,
   // never over it.
-  toComposer(text, images = []) {
+  toComposer(text, images = [], quotes = []) {
+    // Text the host hands back may still carry the structured Quote Chip blocks
+    // of a rejected send: they return to the tray, never as raw markup in the input.
+    const parsed = typeof text === "string" && text.includes("--- Quote · ") ? parseQuotedMessage(text) : null;
+    const body = parsed?.quotes.length ? parsed.instruction : text;
     const now = this.composer.value.replace(/\s+$/, "");
-    if (text) this.composer.set(now.trim() ? `${now}\n\n${text}` : text);
+    if (body) this.composer.set(now.trim() ? `${now}\n\n${body}` : body);
     for (const im of images) this.composer.addChip(im.path, { size: im.size ?? null });
+    for (const quote of [...(parsed?.quotes ?? []), ...quotes]) this.composer.addQuote(quote);
     this.composer.focus();
   }
 
@@ -968,12 +973,19 @@ export default class HerdrChat extends View {
     const editing = this.editingQueued;
     if (mode === "auto" && editing?.lane === "followUp") mode = "followUp";
     this.editingQueued = null;
-    // The draft as typed (its skill pills as `/skill:…`, its chips), for when the send fails.
-    const draft = { text: this.composer.value.replace(/\s+$/, ""), images: this.composer.chips.map((c) => ({ path: c.path, size: c.size })) };
-    const text = this.composer.message().replace(/\s+$/, "");
+    // The draft as typed (its skill pills as `/skill:…`, its chips, its Quote Chips), for when the send fails.
+    const draft = {
+      text: this.composer.value.replace(/\s+$/, ""),
+      images: this.composer.chips.map((c) => ({ path: c.path, size: c.size })),
+      quotes: [...(this.composer.quotes ?? [])],
+    };
+    const instruction = this.composer.message().replace(/\s+$/, "");
+    // Attached Quote Chips travel as structured context beside the instruction.
+    // The guard keeps the plain-send path free of the quote assembler.
+    const text = (draft.quotes.length ? composeOutgoingMessage(instruction, draft.quotes) : instruction).replace(/\s+$/, "");
     const images = draft.images.map((c) => c.path);
     if (!text.trim() && !images.length) return;
-    const m = /^\/(\S+)\s*([\s\S]*)$/.exec(text.trim());
+    const m = /^\/(\S+)\s*([\s\S]*)$/.exec(instruction.trim());
     // /reload on a host older than the install restarts the host, not just the agent.
     if (m?.[1] === "reload" && !images.length && this.updater.canRestart(this.conn.welcome)) {
       this.composer.clear();
@@ -999,7 +1011,7 @@ export default class HerdrChat extends View {
       try {
         await this.req("send", { text, ...(images.length ? { images } : {}), mode }, cx, { timeout: sendTimeout });
       } catch (e) {
-        this.toComposer(draft.text, draft.images);
+        this.toComposer(draft.text, draft.images, draft.quotes);
         this.editingQueued ??= editing;
         this.flash(`send: ${message(e)}${e instanceof NotTaken ? "" : " (it may have been sent)"}`, cx);
       }
@@ -1010,7 +1022,10 @@ export default class HerdrChat extends View {
   sendDelegation(cx) {
     if (!this.delegation) return;
     const draft = this.composer.draft();
-    const text = draft.message.replace(/\s+$/, "");
+    const instruction = (draft.message ?? "").replace(/\s+$/, "");
+    // Quote Chips hand Primary Agent replies and earlier results to this
+    // Delegation Run as structured context; the prompt alone travels otherwise.
+    const text = (draft.quotes?.length ? composeOutgoingMessage(instruction, draft.quotes) : instruction).replace(/\s+$/, "");
     const images = draft.images.map((image) => image.path);
     if (!text.trim() && !images.length) return;
     const payload = { provider: draft.provider, text, images };
@@ -1768,10 +1783,38 @@ export default class HerdrChat extends View {
     });
   }
 
-  // Edit and resend: the message's text back in the composer.
+  // Quote on a Primary Agent reply: a Quote Chip in the composer, never the
+  // reply's full text pasted into the input.
+  quoteReply(it, cx) {
+    this.attachQuote(quoteChipFromReply(it), cx);
+  }
+
+  // Quote back on a Delegation Run: the run's result (or error) becomes a Quote
+  // Chip the person sends to the Primary Agent or forwards into another
+  // Delegation Run. Nothing is injected or dispatched here (ADR-0002).
+  quoteDelegation(run, cx) {
+    if (run?.result == null && run?.error == null) return;
+    this.attachQuote(quoteChipFromDelegationRun(run), cx);
+  }
+
+  attachQuote(quote, cx) {
+    if (!quote?.text) return false;
+    this.composer.addQuote(quote);
+    this.composer.focus();
+    this.flash(`Quote attached · ${quote.source} ${quote.label}`, cx);
+    this.debug.mark();
+    cx.notify();
+    return true;
+  }
+
+  // Edit and resend: the message's instruction back in the composer, with its
+  // Quote Chips returned to the tray instead of their raw blocks.
   editResend(it, cx) {
     const env = /^\s*<hc from="[^"]*"[^>]*>([\s\S]*?)<\/hc>\s*$/.exec(it.text ?? "");
-    this.composer.set(env ? env[1] : typedText(it));
+    const typed = env ? env[1] : typedText(it);
+    const parsed = typed.includes("--- Quote · ") ? parseQuotedMessage(typed) : null;
+    this.composer.set(parsed?.quotes.length ? parsed.instruction : typed);
+    for (const quote of parsed?.quotes ?? []) this.composer.addQuote(quote);
     this.composer.focus();
     this.debug.mark();
     cx.notify();
@@ -2635,6 +2678,7 @@ export default class HerdrChat extends View {
       setHover: (id, on, cx) => this.setHover(id, on, cx), svgHover: this.svgHover ?? null,
       setSvgHover: (key, on, cx) => this.setSvgHover(key, on, cx), groupOpen: (id) => this.groups.get(id),
       stopDelegation: (id, cx) => this.stopDelegation(id, cx),
+      quoteReply: (it, cx) => this.quoteReply(it, cx), quoteDelegation: (run, cx) => this.quoteDelegation(run, cx),
       groupAnim: (id) => this.groupAnims.get(id) ?? null, groupMeasured: (id, h, cx) => this.groupMeasured(id, h, cx),
       modelName: (m) => this.modelName(m), showCost: this.caps()?.cost !== false,
       children: this.children, color: (fg) => (fg?.startsWith("#") ? fg : theme()[fg] ?? null),
