@@ -167419,10 +167419,11 @@ var CodexAdapter = class {
       ids.add(value);
       tiers.push({ id: value, label: str6(label) ?? `${value[0].toUpperCase()}${value.slice(1)}`, description: str6(description) ?? "" });
     };
+    const beforeModern = tiers.length;
     if (Array.isArray(model?.serviceTiers)) {
       for (const tier of model.serviceTiers) if (tier && typeof tier === "object") add(tier.id, tier.name, tier.description);
     }
-    if (Array.isArray(model?.additionalSpeedTiers)) {
+    if (tiers.length === beforeModern && Array.isArray(model?.additionalSpeedTiers)) {
       for (const id of model.additionalSpeedTiers) add(id, void 0, "");
     }
     add(model?.defaultServiceTier, void 0, "");

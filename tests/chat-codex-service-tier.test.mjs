@@ -160,8 +160,8 @@ const modelList = [
     id: "gpt-modern-service-tiers",
     displayName: "GPT Modern Tiers",
     inputModalities: ["text"],
-    serviceTiers: [{ id: "fast", name: "Priority Fast", description: "Modern tier metadata." }],
-    additionalSpeedTiers: ["fast", "flex"],
+    serviceTiers: [{ id: "priority", name: "Fast", description: "2x speed, increased usage" }],
+    additionalSpeedTiers: ["fast"],
   },
   {
     id: "gpt-default-tier-fallback",
@@ -231,7 +231,7 @@ test("an empty modern service tier list falls back to deduplicated legacy speed 
   ]);
 });
 
-test("modern tier metadata wins duplicate legacy entries while unique legacy tiers are appended", () => {
+test("modern serviceTiers supersedes deprecated additionalSpeedTiers without duplicating Fast", () => {
   const harness = adapterHarness({ models: modelList });
   const { adapter, events } = harness;
   adapter.settings.model = "gpt-modern-service-tiers";
@@ -239,8 +239,7 @@ test("modern tier metadata wins duplicate legacy entries while unique legacy tie
   const publishedTiers = events.filter((event) => event.type === "capabilities").at(-1)?.capabilities.serviceTiers;
   assert.deepEqual(JSON.parse(JSON.stringify(publishedTiers)), [
     { id: "default", label: "Standard", description: "Use the standard service tier." },
-    { id: "fast", label: "Priority Fast", description: "Modern tier metadata." },
-    { id: "flex", label: "Flex", description: "" },
+    { id: "priority", label: "Fast", description: "2x speed, increased usage" },
   ]);
 });
 
