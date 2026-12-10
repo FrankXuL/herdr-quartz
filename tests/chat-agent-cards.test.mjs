@@ -4,6 +4,7 @@ import test from "node:test";
 
 import { findMatches } from "../mods/chat/find.js";
 import { buildRows, cardLive, defaultOpen, groupCards, groupSummary, latestAgentTool } from "../mods/chat/rows.js";
+import { commandChips, fileTarget, latestActionLabel, searchChips, stepLabel } from "../mods/chat/tool-format.js";
 
 const state = (phase = "idle") => ({ phase, dialog: null });
 const tool = (id, ts, status = "done", extra = {}) => ({
@@ -125,6 +126,7 @@ const cards = new Function(
   "plural", "relTime", "shortPath", "skillsOf", "spinner", "thumbnail", "typedText", "unwrapHc", "PROVIDER_NAMES",
   "providerIcon", "blocks", "copyButton", "diffView", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
   "groupCards", "groupSummary", "latestAgentTool", "SPACE",
+  "commandChips", "fileTarget", "latestActionLabel", "searchChips", "stepLabel",
   `${cardsSource.replace(/^import .+\n/gm, "").replace(/^export /gm, "")}\nreturn { row };`,
 )(
   fakeElement, fakeElement, fakeElement, () => "", () => "#000000", (value) => value, String, (ms) => `${ms}ms`, fakeElement,
@@ -136,6 +138,7 @@ const cards = new Function(
   (id, text) => { const el = fakeElement(); el.child(text); return el; }, () => fakeElement(),
   cardLive, defaultOpen, groupCards, groupSummary, latestAgentTool,
   { slot: 20, slotGap: 4, card: 6, lineH: 22 },
+  commandChips, fileTarget, latestActionLabel, searchChips, stepLabel,
 );
 
 test("the live agent phase and an expanded active agent keep long lists scrollable", () => {
@@ -283,24 +286,39 @@ test("agent phase and step lists follow new tail items until the person scrolls 
   chat.groupScrolls = new Map();
   chat.agentStepsScrolls = new Map();
 
+  let stopped = 0, notified = 0;
+  const cx = { stop_propagation() { stopped++; }, notify() { notified++; } };
+
   chat.trackedScroll(chat.groupScrolls, "phase", 25);
-  chat.scrollWheel(chat.groupScrolls, "phase", { delta: { y: 20 } });
+  // At the very top there is no room upward: the wheel passes through to the
+  // timeline outside, and tail following is left alone.
+  assert.equal(chat.scrollWheel(chat.groupScrolls, "phase", { delta: { y: 20 } }, cx), false,
+    "a wheel at the top edge is not consumed by the live window");
+  assert.equal(stopped, 0, "the top edge does not stop propagation");
+  handles[0].y = 120;
+  assert.equal(chat.scrollWheel(chat.groupScrolls, "phase", { delta: { y: 20 } }, cx), true,
+    "with room above the live window takes the wheel");
+  assert.equal(stopped, 1, "a consuming wheel stops reaching the outer timeline");
   chat.trackedScroll(chat.groupScrolls, "phase", 26);
-  chat.scrollWheel(chat.groupScrolls, "phase", { delta: { y: -20 } });
+  chat.scrollWheel(chat.groupScrolls, "phase", { delta: { y: -20 } }, cx);
   chat.trackedScroll(chat.groupScrolls, "phase", 26);
   assert.deepEqual(handles[0].calls, [24], "scrolling down in the middle never jumps directly to the tail");
 
   handles[0].y = 340;
-  chat.scrollWheel(chat.groupScrolls, "phase", { delta: { y: -20 } });
+  assert.equal(chat.scrollWheel(chat.groupScrolls, "phase", { delta: { y: -20 } }, cx), false,
+    "a wheel at the bottom edge passes through");
+  assert.equal(stopped, 2, "the bottom edge does not stop propagation");
   chat.trackedScroll(chat.groupScrolls, "phase", 26);
   chat.trackedScroll(chat.agentStepsScrolls, "agent", 3);
-  chat.scrollWheel(chat.agentStepsScrolls, "agent", { delta: { y: 20 } });
+  handles[1].y = 40;
+  chat.scrollWheel(chat.agentStepsScrolls, "agent", { delta: { y: 20 } }, cx);
   chat.trackedScroll(chat.agentStepsScrolls, "agent", 4);
   chat.pruneScrolls(chat.groupScrolls, new Set());
   chat.pruneScrolls(chat.agentStepsScrolls, new Set());
 
   assert.deepEqual(handles[0].calls, [24, 25], "reaching the bottom resumes tail following");
   assert.deepEqual(handles[1].calls, [2], "expanded steps pause after an upward scroll");
+  assert.ok(notified > 0, "a room change asks the view to redraw its fading edges");
   assert.equal(handles.every((handle) => handle.released), true, "settled or hidden scroll handles are released");
   assert.equal(chat.groupScrolls.size + chat.agentStepsScrolls.size, 0);
 });

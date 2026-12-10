@@ -199,6 +199,8 @@ export function buildRows(items, state, runs = []) {
       notified.add(key);
     }
     if (it.kind === "assistant") (run ??= { assistants: [], lastRow: null, lastRowIndex: -1 }).assistants.push(it);
+    // An empty thinking placeholder never breaks the work group or leaves a blank line.
+    if (it.kind === "thinking" && !it.streaming && !it.text?.trim() && it.durationMs == null) continue;
     if (!visible(it)) continue;
     if (WORK.has(it.kind)) {
       (group ??= []).push(it);
@@ -238,10 +240,25 @@ const VERB = {
   search: ["searched", "time"], web: ["made", "web lookup"], agent: ["ran", "agent"], generic: ["called", "tool"],
 };
 
-// A work group's summary: "Ran 3 commands · read 2 files · edited 1 file", its
-// span of time, and its worst status.
+// Which soft semantic tile a phase head wears, from what the phase did most.
+const DOMINANT_ORDER = ["agent", "edit", "bash", "search", "read", "thinking", "generic"];
+const DOMINANT_OF = {
+  agent: "agent", edit: "edit", write: "edit", bash: "bash", search: "search", read: "read", web: "search", generic: "generic",
+};
+
+function dominantOf(counts) {
+  let best = "generic";
+  for (const k of DOMINANT_ORDER) {
+    if ((counts[k] ?? 0) > (counts[best] ?? 0)) best = k;
+  }
+  return (counts[best] ?? 0) > 0 ? best : "generic";
+}
+
+// A work group's summary: "Ran 3 commands · read 2 files · edited 1 file", the
+// phase's dominant kind (its PhaseTile), its span of time, and its worst status.
 export function groupSummary(items) {
   const n = {};
+  const counts = { agent: 0, edit: 0, bash: 0, search: 0, read: 0, thinking: 0, generic: 0 };
   const paths = { edit: new Set(), write: new Set(), read: new Set() };
   let thinking = 0, failed = false, declined = false, running = false, start = Infinity, end = 0;
   for (const it of items) {
@@ -249,6 +266,7 @@ export function groupSummary(items) {
     end = Math.max(end, (it.ts ?? 0) + (it.durationMs ?? 0));
     if (it.kind === "thinking") {
       thinking++;
+      if (it.streaming || it.text?.trim()) counts.thinking++;
       if (it.streaming) running = true;
       continue;
     }
@@ -256,6 +274,7 @@ export function groupSummary(items) {
     const k = VERB[type] ? type : "generic";
     if (paths[k] && it.detail?.path) paths[k].add(it.detail.path);
     n[k] = (n[k] ?? 0) + 1;
+    counts[DOMINANT_OF[type] ?? "generic"]++;
     if (it.status === "error") failed = true;
     if (it.status === "declined") declined = true;
     if (it.status === "running" || it.status === "pending") running = true;
@@ -270,5 +289,5 @@ export function groupSummary(items) {
   if (!parts.length && thinking) parts.push("Thought");
   let text = parts.join(" · ");
   text = text.charAt(0).toUpperCase() + text.slice(1);
-  return { text, failed, declined, running, ms: end > start && start !== Infinity ? end - start : null };
+  return { text, dominant: dominantOf(counts), failed, declined, running, ms: end > start && start !== Infinity ? end - start : null };
 }

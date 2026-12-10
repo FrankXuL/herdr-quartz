@@ -4,6 +4,7 @@ import test from "node:test";
 
 import { buildRows } from "../mods/chat/rows.js";
 import { QUOTE_HEADER, parseQuotedMessage, quoteChipLabel } from "../mods/chat/delegation.js";
+import { commandChips, fileTarget, latestActionLabel, searchChips, stepLabel } from "../mods/chat/tool-format.js";
 
 const state = (phase = "idle") => ({ phase, dialog: null });
 const tool = (id, ts, extra = {}) => ({ id, kind: "tool", ts, title: id, status: "completed", ...extra });
@@ -116,6 +117,7 @@ const cardsModule = new Function(
   "plural", "relTime", "shortPath", "skillsOf", "spinner", "thumbnail", "typedText", "unwrapHc", "PROVIDER_NAMES",
   "providerIcon", "blocks", "copyButton", "diffView", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
   "groupCards", "groupSummary", "SPACE", "QUOTE_HEADER", "parseQuotedMessage", "quoteChipLabel",
+  "commandChips", "fileTarget", "latestActionLabel", "searchChips", "stepLabel",
   `${cardsSource.replace(/^import .+\n/gm, "").replace(/^export /gm, "")}\nreturn { row, delegation: typeof delegation === "undefined" ? null : delegation };`,
 ) (
   fakeElement, fakeElement, fakeElement, () => "", () => "#000000", (s) => s, String, String, fakeElement,
@@ -126,6 +128,7 @@ const cardsModule = new Function(
   (id, text) => { proseCalls.push([id, text]); const el = fakeElement(); el.child(text); return el; }, () => fakeElement(),
   () => [], () => false, () => [], () => ({}), { slot: 20, slotGap: 4, card: 6, lineH: 22 },
   QUOTE_HEADER, parseQuotedMessage, quoteChipLabel,
+  commandChips, fileTarget, latestActionLabel, searchChips, stepLabel,
 );
 
 function renderDelegation(row, context) {

@@ -25,7 +25,7 @@
 //   status:toggle-hidden, statuses (the +N popover), plan (opens or closes the plan strip's steps), find
 //   handoff:return|show|close|cancel (the hand-off banner), conflict:go|take
 
-import { View, div } from "gpui-kit";
+import { View, div, Background, PathBuilder } from "gpui-kit";
 import { fps_monitor } from "gpui-fps";
 import { v_flex, h_flex, Popup, InputState, Input, ScrollHandle } from "gpui-base";
 import { agents, appHome, closeOverlay, focused, hc, home, nextCommand, notify, openOverlay, panes, props, run, settings, setShared, shared, spaces, terminals, theme, updates, window as appWindow } from "herdr";
@@ -71,6 +71,16 @@ function scrollAtBottom(handle) {
   const viewport = handle.viewport_size();
   return offset.y + viewport.height >= content.height - 1;
 }
+
+// A unit rectangle (percentage coordinates stretch to the parent box), filled
+// with a Background gradient: the live windows' fading edges.
+const FULL_RECT = PathBuilder.fill()
+  .move_to(0, 0)
+  .line_to("100%", 0)
+  .line_to("100%", "100%")
+  .line_to(0, "100%")
+  .close()
+  .build();
 
 // A model provider's name for the model picker's scope tabs: its id with the dashes
 // out. The agent names its providers (two Claude Code logins are two providers, so an
@@ -179,6 +189,7 @@ export default class HerdrChat extends View {
     this.loadingOlder = false;
     this.editorAcked = null;
     this.hover = null; // the message under the pointer (its action row shows)
+    this.hoveredGroup = null; // the phase head under the pointer (its tile shows the fold chevron)
     this.copiedAt = new Map(); // copy button id → when (✓ for 1.5 s)
     this.groups = new Map(); // work group id → open (the person's choice)
     this.groupAnims = new Map(); // work group id → {target, step, h} while it slides
@@ -1776,6 +1787,15 @@ export default class HerdrChat extends View {
     cx.notify();
   }
 
+  // The phase head under the pointer: its PhaseTile lends the fold chevron.
+  setGroupHover(id, on, cx) {
+    const next = on ? id : this.hoveredGroup === id ? null : this.hoveredGroup;
+    if (next === this.hoveredGroup) return;
+    this.hoveredGroup = next;
+    this.debug.mark();
+    cx.notify();
+  }
+
   // The diagram under the pointer (rich.js shows its ⤢ enlarge hint).
   setSvgHover(key, on, cx) {
     const next = on ? key : this.svgHover === key ? null : this.svgHover ?? null;
@@ -2726,11 +2746,45 @@ export default class HerdrChat extends View {
     return state.handle;
   }
 
-  scrollWheel(map, id, event) {
+  // A live window only takes the wheel while it still has room that way: at its
+  // top or bottom the event passes through to the timeline outside it, and the
+  // fading edges are re-decided only when that room actually changes.
+  scrollWheel(map, id, event, cx) {
     const state = map.get(id);
-    if (!state) return;
-    if (event?.delta?.y > 0) state.follow = false;
-    else if (event?.delta?.y < 0) state.follow = scrollAtBottom(state.handle);
+    if (!state) return false;
+    const dy = event?.delta?.y ?? 0;
+    if (!dy) return false;
+    const atTop = (state.handle.offset()?.y ?? 0) <= 0.5;
+    const atBottom = scrollAtBottom(state.handle);
+    const roomChanged = state.top !== !atTop || state.bottom !== !atBottom;
+    if (roomChanged) {
+      state.top = !atTop;
+      state.bottom = !atBottom;
+      cx?.notify?.();
+    }
+    // A wheel that would leave the window is passed through to the timeline
+    // outside; one with room is taken, and tail following follows the gesture.
+    let consume;
+    if (dy > 0) {
+      consume = !atTop;
+      if (consume) state.follow = false;
+    } else if (atBottom) {
+      consume = false;
+      state.follow = true;
+    } else {
+      consume = true;
+      state.follow = false;
+    }
+    if (consume) cx?.stop_propagation?.();
+    return consume;
+  }
+
+  // A soft background→transparent band for a live window's edge. The paint is
+  // legal from render; a fake or missing window simply draws nothing.
+  paintFade(angle, from, to) {
+    const win = globalThis.window;
+    if (!win?.paint_path) return null;
+    return win.paint_path(FULL_RECT, Background.linear_gradient(angle, from, to));
   }
 
   pruneScrolls(map, keep) {
@@ -2853,6 +2907,8 @@ export default class HerdrChat extends View {
       openFile: (p, line, cx) => this.openFile(p, line, cx), openLink: (url, cx) => this.followMarkdownLink(url, cx), editResend: (it, cx) => this.editResend(it, cx),
       setHover: (id, on, cx) => this.setHover(id, on, cx), svgHover: this.svgHover ?? null,
       setSvgHover: (key, on, cx) => this.setSvgHover(key, on, cx), groupOpen: (id) => this.groups.get(id),
+      groupHovered: (id) => this.hoveredGroup === id, setGroupHover: (id, on, cx) => this.setGroupHover(id, on, cx),
+      fade: (angle, from, to) => this.paintFade(angle, from, to),
       stopDelegation: (id, cx) => this.stopDelegation(id, cx),
       closeDelegation: (id, cx) => this.closeDelegation(id, cx),
       answerDelegation: (id, choice, cx) => this.answerDelegation(id, choice, cx),
@@ -2862,9 +2918,9 @@ export default class HerdrChat extends View {
       quoteReply: (it, cx) => this.quoteReply(it, cx), quoteDelegation: (run, cx) => this.quoteDelegation(run, cx),
       groupAnim: (id) => this.groupAnims.get(id) ?? null, groupMeasured: (id, h, cx) => this.groupMeasured(id, h, cx),
       groupScroll: (id, count) => this.trackedScroll(this.groupScrolls, id, count),
-      groupWheel: (id, event, cx) => this.scrollWheel(this.groupScrolls, id, event),
+      groupWheel: (id, event, cx) => this.scrollWheel(this.groupScrolls, id, event, cx),
       agentStepsScroll: (id, count) => this.trackedScroll(this.agentStepsScrolls, id, count),
-      agentStepsWheel: (id, event, cx) => this.scrollWheel(this.agentStepsScrolls, id, event),
+      agentStepsWheel: (id, event, cx) => this.scrollWheel(this.agentStepsScrolls, id, event, cx),
       modelName: (m) => this.modelName(m), showCost: this.caps()?.cost !== false,
       children: this.children, color: (fg) => (fg?.startsWith("#") ? fg : theme()[fg] ?? null),
     };
